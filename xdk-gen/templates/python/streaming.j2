@@ -11,6 +11,7 @@ Generated automatically - do not edit manually.
 
 import codecs
 import json
+import socket
 import time
 import logging
 import random
@@ -23,6 +24,7 @@ from typing import (
     Generator,
     Iterator,
     Optional,
+    Tuple,
     Type,
     TypeVar,
     Union,
@@ -89,6 +91,22 @@ class StreamError(Exception):
         }
 
 
+class StreamIdleTimeoutError(StreamError):
+    """Exception raised when no data or keep-alive heartbeat arrives within idle_timeout."""
+
+    def __init__(
+        self,
+        idle_timeout: float,
+        original_exception: Optional[Exception] = None,
+    ):
+        super().__init__(
+            f"No data or keep-alive received for {idle_timeout}s",
+            StreamErrorType.TIMEOUT,
+            original_exception=original_exception,
+        )
+        self.idle_timeout = idle_timeout
+
+
 @dataclass
 class StreamConfig:
     """Configuration for streaming connections with retry behavior.
@@ -99,19 +117,25 @@ class StreamConfig:
         max_backoff: Maximum backoff delay in seconds (default: 64.0).
         backoff_multiplier: Multiplier for exponential backoff (default: 2.0).
         jitter: Whether to add random jitter to backoff times (default: True).
-        timeout: Request timeout in seconds. None for no timeout.
+        timeout: Request timeout in seconds (or (connect, read) tuple). None for no timeout.
         chunk_size: Size of chunks to read from stream (default: 1024).
         on_connect: Optional callback when connection is established.
         on_disconnect: Optional callback when connection is lost.
         on_reconnect: Optional callback when reconnection is attempted.
         on_error: Optional callback when an error occurs.
+        idle_timeout: Optional per-read idle timeout in seconds (e.g., 60.0). Reconnects
+            (or raises StreamIdleTimeoutError if max_retries == 0) when no posts or 20-second
+            keep-alive heartbeats arrive within this window. Disabled by default.
+        reconnect_on_close: Reconnect when the server closes the stream cleanly (default: True;
+            skipped when max_retries == 0).
+        on_keep_alive: Optional callback invoked on each keep-alive heartbeat (bare newline or {}).
     """
     max_retries: int = 10
     initial_backoff: float = 1.0
     max_backoff: float = 64.0
     backoff_multiplier: float = 2.0
     jitter: bool = True
-    timeout: Optional[float] = None
+    timeout: Optional[Union[float, Tuple[float, float]]] = None
     chunk_size: int = 1024
     
     # Callbacks for connection lifecycle events
@@ -119,6 +143,11 @@ class StreamConfig:
     on_disconnect: Optional[Callable[[Optional[Exception]], None]] = None
     on_reconnect: Optional[Callable[[int, float], None]] = None  # (attempt, delay)
     on_error: Optional[Callable[[StreamError], None]] = None
+
+    # Keep-alive & idle stall recovery options
+    idle_timeout: Optional[float] = None
+    reconnect_on_close: bool = True
+    on_keep_alive: Optional[Callable[[], None]] = None
 
 
 @dataclass
@@ -128,7 +157,24 @@ class StreamState:
     current_backoff: float = 1.0
     is_connected: bool = False
     total_items_received: int = 0
+    total_bytes_received: int = 0
+    total_heartbeats_received: int = 0
     last_error: Optional[StreamError] = None
+
+
+def _is_read_timeout_exception(exception: Exception) -> bool:
+    """Return True if an exception (or its cause/args) represents a socket read timeout."""
+    if isinstance(exception, (Timeout, ReadTimeout, TimeoutError, socket.timeout)):
+        return True
+    cause = getattr(exception, "__cause__", None) or getattr(exception, "__context__", None)
+    if isinstance(cause, (Timeout, ReadTimeout, TimeoutError, socket.timeout)):
+        return True
+    for arg in getattr(exception, "args", ()):
+        if isinstance(arg, Exception) and arg is not exception:
+            if _is_read_timeout_exception(arg):
+                return True
+    msg = str(exception).lower()
+    return "read timed out" in msg or "timed out" in msg
 
 
 def _classify_error(exception: Exception, response: Optional[requests.Response] = None) -> StreamError:
@@ -175,18 +221,19 @@ def _classify_error(exception: Exception, response: Optional[requests.Response] 
                 response_body,
             )
     
+    # Handle timeouts (including urllib3 ReadTimeoutError wrapped inside ConnectionError)
+    if _is_read_timeout_exception(exception):
+        return StreamError(
+            f"Timeout: {exception}",
+            StreamErrorType.TIMEOUT,
+            exception,
+        )
+
     # Handle connection-level errors
     if isinstance(exception, (ConnectionError, ConnectionResetError, BrokenPipeError)):
         return StreamError(
             f"Connection error: {exception}",
             StreamErrorType.CONNECTION_ERROR,
-            exception,
-        )
-    
-    if isinstance(exception, (Timeout, ReadTimeout)):
-        return StreamError(
-            f"Timeout: {exception}",
-            StreamErrorType.TIMEOUT,
             exception,
         )
     
@@ -285,7 +332,7 @@ def stream_with_retry(
             
             # Successfully connected
             state.is_connected = True
-            items_before = state.total_items_received
+            bytes_before = state.total_bytes_received
             
             if config.on_connect:
                 try:
@@ -297,7 +344,11 @@ def stream_with_retry(
             try:
                 yield from _process_stream(response, config, state, response_model)
             finally:
-                if state.total_items_received > items_before:
+                try:
+                    response.close()
+                except Exception:
+                    pass
+                if state.total_bytes_received > bytes_before:
                     state.retry_count = 0
                     state.current_backoff = config.initial_backoff
             
@@ -310,8 +361,8 @@ def stream_with_retry(
                 except Exception as e:
                     logger.warning(f"on_disconnect callback failed: {e}")
             
-            # When max_retries == 0, exit cleanly on normal stream completion
-            if config.max_retries == 0:
+            # Exit cleanly if reconnect_on_close is disabled or max_retries == 0
+            if not config.reconnect_on_close or config.max_retries == 0:
                 break
             if config.max_retries > 0 and state.retry_count >= config.max_retries:
                 break
@@ -356,7 +407,9 @@ def stream_with_retry(
                 raise
             
             # Check if we've exceeded max retries
-            if config.max_retries >= 0 and state.retry_count >= config.max_retries:
+            if config.max_retries == 0:
+                raise e
+            if config.max_retries > 0 and state.retry_count >= config.max_retries:
                 logger.error(f"Max retries ({config.max_retries}) exceeded")
                 raise StreamError(
                     f"Max retries exceeded after {state.retry_count} attempts. Last error: {e}",
@@ -440,11 +493,21 @@ def _make_stream_request(
     json_data: Optional[Dict[str, Any]],
 ) -> requests.Response:
     """Make the HTTP request for streaming."""
+    effective_timeout: Any = config.timeout
+    if config.idle_timeout is not None and config.idle_timeout > 0:
+        if isinstance(config.timeout, tuple):
+            connect_timeout = config.timeout[0]
+        elif config.timeout is not None and config.timeout > 0:
+            connect_timeout = config.timeout
+        else:
+            connect_timeout = 30.0
+        effective_timeout = (connect_timeout, config.idle_timeout)
+
     request_kwargs = {
         "params": params or {},
         "headers": headers or {},
         "stream": True,
-        "timeout": config.timeout,
+        "timeout": effective_timeout,
     }
     
     if json_data:
@@ -480,6 +543,11 @@ def _process_stream(
         ):
             if not chunk:
                 continue
+
+            # Any received bytes (posts or heartbeats) mean the connection is healthy
+            state.total_bytes_received += len(chunk)
+            state.retry_count = 0
+            state.current_backoff = config.initial_backoff
             
             # Decode incrementally so multi-byte UTF-8 characters split across
             # TCP chunk boundaries never raise UnicodeDecodeError.
@@ -495,11 +563,14 @@ def _process_stream(
                 line, buffer = buffer.split('\n', 1)
                 line = line.strip()
                 
-                if not line:
-                    continue
-                
-                # Skip keep-alive signals (empty JSON or heartbeats)
-                if line in ('', '{}'):
+                # Keep-alive signals (bare newline every ~20s or empty JSON {})
+                if not line or line == '{}':
+                    state.total_heartbeats_received += 1
+                    if config.on_keep_alive:
+                        try:
+                            config.on_keep_alive()
+                        except Exception as callback_error:
+                            logger.warning(f"on_keep_alive callback failed: {callback_error}")
                     continue
                 
                 try:
@@ -533,17 +604,27 @@ def _process_stream(
                 pass
                 
     except ChunkedEncodingError as e:
+        if _is_read_timeout_exception(e) and config.idle_timeout is not None and config.idle_timeout > 0:
+            raise StreamIdleTimeoutError(config.idle_timeout, original_exception=e)
         raise StreamError(
             "Stream was interrupted",
             StreamErrorType.STREAM_INTERRUPTED,
             e,
         )
-    except (ConnectionError, ConnectionResetError) as e:
-        raise StreamError(
-            "Connection lost",
-            StreamErrorType.CONNECTION_ERROR,
-            e,
-        )
     except Exception as e:
+        if _is_read_timeout_exception(e):
+            if config.idle_timeout is not None and config.idle_timeout > 0:
+                raise StreamIdleTimeoutError(config.idle_timeout, original_exception=e)
+            raise StreamError(
+                f"Timeout: {e}",
+                StreamErrorType.TIMEOUT,
+                e,
+            )
+        if isinstance(e, (ConnectionError, ConnectionResetError)):
+            raise StreamError(
+                "Connection lost",
+                StreamErrorType.CONNECTION_ERROR,
+                e,
+            )
         raise _classify_error(e)
 

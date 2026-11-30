@@ -8,16 +8,21 @@ import com.x.xdk.auth.OAuth2Pkce;
 import com.x.xdk.http.HttpTransport;
 import com.x.xdk.streaming.EventStream;
 import com.x.xdk.streaming.StreamConfig;
+import com.x.xdk.streaming.StreamIdleTimeoutException;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
@@ -167,5 +172,291 @@ public class XClientCoreTest {
         }
         assertEquals(1, items.size());
         assertEquals("Bonjour 🚀 café", items.get(0).get("data").get("text").asText());
+    }
+
+    @Test
+    void eventStreamInvokesOnKeepAliveForHeartbeats() {
+        byte[] payload = "\r\n\n{}\n{\"data\":{\"id\":\"1\"}}\n".getBytes(StandardCharsets.UTF_8);
+        AtomicInteger heartbeats = new AtomicInteger(0);
+        XClient client = XClient.builder().bearerToken("token").build();
+        List<JsonNode> items = new ArrayList<>();
+        try (EventStream<JsonNode> stream =
+                new EventStream<>(
+                        () -> new ByteArrayInputStream(payload),
+                        client.getObjectMapper(),
+                        JsonNode.class,
+                        StreamConfig.builder()
+                                .maxRetries(0)
+                                .onKeepAlive(heartbeats::incrementAndGet)
+                                .build())) {
+            for (JsonNode item : stream) {
+                items.add(item);
+            }
+        }
+        assertEquals(3, heartbeats.get());
+        assertEquals(1, items.size());
+        assertEquals("1", items.get(0).get("data").get("id").asText());
+    }
+
+    @Test
+    void eventStreamIdleTimeoutReconnectsAndResetsRetriesOnHeartbeats() {
+        XClient client = XClient.builder().bearerToken("token").build();
+        AtomicInteger connections = new AtomicInteger(0);
+        AtomicInteger heartbeats = new AtomicInteger(0);
+
+        // Connection 1 stalls immediately -> triggers retry 1/1
+        // Connection 2 sends a heartbeat then stalls -> heartbeat resets retries -> triggers retry 1/1
+        // Connection 3 delivers a post and closes
+        List<JsonNode> items = new ArrayList<>();
+        try (EventStream<JsonNode> stream =
+                new EventStream<>(
+                        () -> {
+                            int n = connections.incrementAndGet();
+                            if (n == 1) {
+                                return blockingStream(null);
+                            }
+                            if (n == 2) {
+                                return blockingStream("\r\n".getBytes(StandardCharsets.UTF_8));
+                            }
+                            return new ByteArrayInputStream(
+                                    "{\"data\":{\"id\":\"recovered\"}}\n"
+                                            .getBytes(StandardCharsets.UTF_8));
+                        },
+                        client.getObjectMapper(),
+                        JsonNode.class,
+                        StreamConfig.builder()
+                                .maxRetries(1)
+                                .initialBackoff(Duration.ofMillis(5))
+                                .maxBackoff(Duration.ofMillis(10))
+                                .idleTimeout(Duration.ofMillis(60))
+                                .onKeepAlive(heartbeats::incrementAndGet)
+                                .build())) {
+            for (JsonNode item : stream) {
+                items.add(item);
+            }
+        }
+
+        assertEquals(3, connections.get());
+        assertEquals(1, heartbeats.get());
+        assertEquals(1, items.size());
+        assertEquals("recovered", items.get(0).get("data").get("id").asText());
+    }
+
+    @Test
+    void eventStreamIdleTimeoutThrowsWhenRetriesDisabled() {
+        XClient client = XClient.builder().bearerToken("token").build();
+        AtomicBoolean closed = new AtomicBoolean(false);
+        StreamIdleTimeoutException thrown =
+                assertThrows(
+                        StreamIdleTimeoutException.class,
+                        () -> {
+                            try (EventStream<JsonNode> stream =
+                                    new EventStream<>(
+                                            () -> blockingStream(null, closed),
+                                            client.getObjectMapper(),
+                                            JsonNode.class,
+                                            StreamConfig.builder()
+                                                    .maxRetries(0)
+                                                    .idleTimeout(Duration.ofMillis(50))
+                                                    .build())) {
+                                stream.iterator().hasNext();
+                            }
+                        });
+        assertEquals(Duration.ofMillis(50), thrown.getIdleTimeout());
+        assertTrue(closed.get());
+    }
+
+    @Test
+    void eventStreamStaysConnectedWhileHeartbeatsArriveFasterThanIdleTimeout() throws Exception {
+        XClient client = XClient.builder().bearerToken("token").build();
+        PipedOutputStream out = new PipedOutputStream();
+        PipedInputStream in = new PipedInputStream(out);
+        AtomicInteger heartbeats = new AtomicInteger(0);
+
+        Thread producer =
+                new Thread(
+                        () -> {
+                            try {
+                                for (int i = 0; i < 4; i++) {
+                                    Thread.sleep(25);
+                                    out.write("\r\n".getBytes(StandardCharsets.UTF_8));
+                                    out.flush();
+                                }
+                                Thread.sleep(25);
+                                out.write(
+                                        "{\"data\":{\"id\":\"alive\"}}\n"
+                                                .getBytes(StandardCharsets.UTF_8));
+                                out.flush();
+                                out.close();
+                            } catch (Exception ignored) {
+                            }
+                        });
+        producer.start();
+
+        List<JsonNode> items = new ArrayList<>();
+        try (EventStream<JsonNode> stream =
+                new EventStream<>(
+                        () -> in,
+                        client.getObjectMapper(),
+                        JsonNode.class,
+                        StreamConfig.builder()
+                                .maxRetries(0)
+                                .idleTimeout(Duration.ofMillis(120))
+                                .onKeepAlive(heartbeats::incrementAndGet)
+                                .build())) {
+            for (JsonNode item : stream) {
+                items.add(item);
+            }
+        }
+        producer.join(2000);
+
+        assertEquals(4, heartbeats.get());
+        assertEquals(1, items.size());
+        assertEquals("alive", items.get(0).get("data").get("id").asText());
+    }
+
+    @Test
+    void eventStreamReconnectOnCloseReopensAfterCleanEof() {
+        XClient client = XClient.builder().bearerToken("token").build();
+        AtomicInteger connections = new AtomicInteger(0);
+        List<String> ids = new ArrayList<>();
+        try (EventStream<JsonNode> stream =
+                new EventStream<>(
+                        () -> {
+                            int n = connections.incrementAndGet();
+                            return new ByteArrayInputStream(
+                                    ("{\"data\":{\"id\":\"c" + n + "\"}}\n")
+                                            .getBytes(StandardCharsets.UTF_8));
+                        },
+                        client.getObjectMapper(),
+                        JsonNode.class,
+                        StreamConfig.builder()
+                                .maxRetries(2)
+                                .initialBackoff(Duration.ofMillis(5))
+                                .reconnectOnClose(true)
+                                .build())) {
+            for (JsonNode item : stream) {
+                ids.add(item.get("data").get("id").asText());
+                if (ids.size() == 2) {
+                    break;
+                }
+            }
+        }
+        assertEquals(Arrays.asList("c1", "c2"), ids);
+    }
+
+    @Test
+    void eventStreamRetriesTransientConnectXApiExceptionsAndFailsFastOn401() {
+        XClient client = XClient.builder().bearerToken("token").build();
+        AtomicInteger attempts = new AtomicInteger(0);
+        List<JsonNode> items = new ArrayList<>();
+        try (EventStream<JsonNode> stream =
+                new EventStream<>(
+                        () -> {
+                            int n = attempts.incrementAndGet();
+                            if (n == 1) {
+                                return blockingStream(null);
+                            }
+                            if (n == 2) {
+                                throw new XApiException("Network error", null);
+                            }
+                            if (n == 3) {
+                                throw new XApiException(
+                                        "Too Many Requests", 429, Collections.emptyMap(), "", null);
+                            }
+                            if (n == 4) {
+                                throw new XApiException(
+                                        "Service Unavailable", 503, Collections.emptyMap(), "", null);
+                            }
+                            return new ByteArrayInputStream(
+                                    "{\"data\":{\"id\":\"after-outage\"}}\n"
+                                            .getBytes(StandardCharsets.UTF_8));
+                        },
+                        client.getObjectMapper(),
+                        JsonNode.class,
+                        StreamConfig.builder()
+                                .maxRetries(5)
+                                .initialBackoff(Duration.ofMillis(5))
+                                .maxBackoff(Duration.ofMillis(10))
+                                .idleTimeout(Duration.ofMillis(50))
+                                .build())) {
+            for (JsonNode item : stream) {
+                items.add(item);
+            }
+        }
+        assertEquals(5, attempts.get());
+        assertEquals(1, items.size());
+        assertEquals("after-outage", items.get(0).get("data").get("id").asText());
+
+        // Non-retryable 401 must fail immediately without retrying
+        AtomicInteger authAttempts = new AtomicInteger(0);
+        XApiException authEx =
+                assertThrows(
+                        XApiException.class,
+                        () -> {
+                            try (EventStream<JsonNode> stream =
+                                    new EventStream<>(
+                                            () -> {
+                                                authAttempts.incrementAndGet();
+                                                throw new XApiException(
+                                                        "Unauthorized",
+                                                        401,
+                                                        Collections.emptyMap(),
+                                                        "",
+                                                        null);
+                                            },
+                                            client.getObjectMapper(),
+                                            JsonNode.class,
+                                            StreamConfig.builder()
+                                                    .maxRetries(3)
+                                                    .initialBackoff(Duration.ofMillis(5))
+                                                    .build())) {
+                                stream.iterator().hasNext();
+                            }
+                        });
+        assertEquals(401, authEx.getStatusCode());
+        assertEquals(1, authAttempts.get());
+    }
+
+    private static InputStream blockingStream(byte[] initialBytes) {
+        return blockingStream(initialBytes, new AtomicBoolean(false));
+    }
+
+    private static InputStream blockingStream(byte[] initialBytes, AtomicBoolean closedFlag) {
+        return new InputStream() {
+            private int pos = 0;
+
+            @Override
+            public int read() throws IOException {
+                byte[] buf = new byte[1];
+                int n = read(buf, 0, 1);
+                return n < 0 ? -1 : (buf[0] & 0xFF);
+            }
+
+            @Override
+            public synchronized int read(byte[] b, int off, int len) throws IOException {
+                if (initialBytes != null && pos < initialBytes.length) {
+                    int n = Math.min(len, initialBytes.length - pos);
+                    System.arraycopy(initialBytes, pos, b, off, n);
+                    pos += n;
+                    return n;
+                }
+                while (!closedFlag.get()) {
+                    try {
+                        wait();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("Interrupted", e);
+                    }
+                }
+                throw new IOException("Stream closed");
+            }
+
+            @Override
+            public synchronized void close() {
+                closedFlag.set(true);
+                notifyAll();
+            }
+        };
     }
 }

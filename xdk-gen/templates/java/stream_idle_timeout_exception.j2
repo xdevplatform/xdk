@@ -1,0 +1,34 @@
+package com.x.xdk.streaming;
+
+import com.x.xdk.XApiException;
+import java.time.Duration;
+
+/**
+ * Thrown when no data or keep-alive heartbeat arrives on a stream within the configured idle
+ * timeout.
+ */
+public final class StreamIdleTimeoutException extends XApiException {
+    private final Duration idleTimeout;
+
+    public StreamIdleTimeoutException(Duration idleTimeout) {
+        super(
+                "No data or keep-alive received for "
+                        + (idleTimeout != null ? idleTimeout.toMillis() : 0L)
+                        + "ms",
+                null);
+        this.idleTimeout = idleTimeout;
+    }
+
+    public StreamIdleTimeoutException(Duration idleTimeout, Throwable cause) {
+        super(
+                "No data or keep-alive received for "
+                        + (idleTimeout != null ? idleTimeout.toMillis() : 0L)
+                        + "ms",
+                cause);
+        this.idleTimeout = idleTimeout;
+    }
+
+    public Duration getIdleTimeout() {
+        return idleTimeout;
+    }
+}

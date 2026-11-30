@@ -67,6 +67,7 @@ language! {
         render "oauth2_token" => "src/main/java/com/x/xdk/auth/OAuth2Token.java",
         render "paginator" => "src/main/java/com/x/xdk/Paginator.java",
         render "stream_config" => "src/main/java/com/x/xdk/streaming/StreamConfig.java",
+        render "stream_idle_timeout_exception" => "src/main/java/com/x/xdk/streaming/StreamIdleTimeoutException.java",
         render "event_stream" => "src/main/java/com/x/xdk/streaming/EventStream.java",
         render "mock_x_api_server" => "examples/com/x/xdk/testing/MockXApiServer.java",
         render "examples_use_cases" => "examples/com/x/xdk/examples/UseCaseExamples.java",

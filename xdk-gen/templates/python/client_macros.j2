@@ -69,8 +69,9 @@ stream_config: Optional[StreamConfig] = None
         {% endif -%}
         {% if operation.is_streaming -%}
             stream_config: Optional StreamConfig for customizing retry behavior, timeouts, and callbacks.
-                Configure max_retries (-1 for infinite), initial_backoff, max_backoff, and lifecycle callbacks
-                (on_connect, on_disconnect, on_reconnect, on_error) for monitoring connection state.
+                Configure max_retries (-1 for infinite), initial_backoff, max_backoff, idle_timeout,
+                reconnect_on_close, and lifecycle callbacks (on_connect, on_disconnect, on_reconnect,
+                on_error, on_keep_alive) for monitoring connection state.
         
         Yields:
             {% if operation.has_json_response %}{{ operation.class_name }}Response{% else %}Dict[str, Any]{% endif %}: Individual streaming data items

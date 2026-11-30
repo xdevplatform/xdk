@@ -3,18 +3,37 @@ package com.x.xdk.streaming;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.x.xdk.XApiException;
 import java.io.BufferedReader;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
 import java.util.concurrent.Callable;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Incremental UTF-8 NDJSON event stream with optional reconnection support.
+ * Incremental UTF-8 NDJSON event stream with optional reconnection, heartbeat callbacks, and idle
+ * timeout detection.
  */
 public final class EventStream<T> implements Iterable<T>, AutoCloseable {
+    private static final class IdleTimerHolder {
+        private static final ScheduledExecutorService SCHEDULER =
+                Executors.newSingleThreadScheduledExecutor(
+                        r -> {
+                            Thread t = new Thread(r, "xdk-stream-idle-watchdog");
+                            t.setDaemon(true);
+                            return t;
+                        });
+    }
+
     private final Callable<InputStream> streamSupplier;
     private final ObjectMapper mapper;
     private final Class<T> itemType;
@@ -51,7 +70,7 @@ public final class EventStream<T> implements Iterable<T>, AutoCloseable {
             private BufferedReader reader;
             private T nextItem;
             private boolean finished = false;
-            private int retries = 0;
+            private final AtomicInteger retries = new AtomicInteger(0);
 
             @Override
             public boolean hasNext() {
@@ -62,6 +81,7 @@ public final class EventStream<T> implements Iterable<T>, AutoCloseable {
                     return false;
                 }
                 while (!closed) {
+                    boolean keepAliveReceived = false;
                     try {
                         if (reader == null) {
                             InputStream is = streamSupplier.call();
@@ -78,26 +98,63 @@ public final class EventStream<T> implements Iterable<T>, AutoCloseable {
                                 return false;
                             }
                             activeStream = is;
+                            InputStream monitored =
+                                    new ActivityTrackingInputStream(
+                                            is,
+                                            config.getIdleTimeout(),
+                                            () -> retries.set(0));
                             // InputStreamReader uses Java's incremental StreamDecoder for UTF-8
-                            reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+                            reader =
+                                    new BufferedReader(
+                                            new InputStreamReader(
+                                                    monitored, StandardCharsets.UTF_8));
                         }
                         String line = reader.readLine();
                         if (line == null) {
                             closeReader();
-                            finished = true;
-                            return false;
+                            if (closed || !config.isReconnectOnClose()) {
+                                finished = true;
+                                return false;
+                            }
+                            int maxRetries = config.getMaxRetries();
+                            if (maxRetries == 0
+                                    || (maxRetries > 0 && retries.get() >= maxRetries)) {
+                                finished = true;
+                                return false;
+                            }
+                            sleepBackoff();
+                            continue;
                         }
                         String trimmed = line.trim();
                         if (trimmed.isEmpty() || "{}".equals(trimmed)) {
-                            // Keep-alive heartbeat
-                            continue;
+                            // Keep-alive heartbeat: connection is healthy
+                            retries.set(0);
+                            keepAliveReceived = true;
+                        } else {
+                            nextItem = mapper.readValue(trimmed, itemType);
+                            retries.set(0);
+                            return true;
                         }
-                        nextItem = mapper.readValue(trimmed, itemType);
-                        retries = 0;
-                        return true;
+                    } catch (IllegalStateException e) {
+                        closeReader();
+                        finished = true;
+                        throw e;
                     } catch (XApiException e) {
                         closeReader();
-                        throw e;
+                        if (closed) {
+                            finished = true;
+                            return false;
+                        }
+                        if (!isRetryable(e)) {
+                            finished = true;
+                            throw e;
+                        }
+                        int maxRetries = config.getMaxRetries();
+                        if (maxRetries == 0 || (maxRetries > 0 && retries.get() >= maxRetries)) {
+                            finished = true;
+                            throw e;
+                        }
+                        sleepBackoff();
                     } catch (Exception e) {
                         closeReader();
                         if (closed) {
@@ -105,23 +162,17 @@ public final class EventStream<T> implements Iterable<T>, AutoCloseable {
                             return false;
                         }
                         int maxRetries = config.getMaxRetries();
-                        if (maxRetries == 0 || (maxRetries > 0 && retries >= maxRetries)) {
+                        if (maxRetries == 0 || (maxRetries > 0 && retries.get() >= maxRetries)) {
                             finished = true;
                             throw new XApiException("Stream failed: " + e.getMessage(), e);
                         }
-                        long backoffMillis =
-                                Math.min(
-                                        config.getMaxBackoff().toMillis(),
-                                        (long)
-                                                (config.getInitialBackoff().toMillis()
-                                                        * Math.pow(2, retries)));
-                        retries++;
-                        try {
-                            Thread.sleep(Math.max(0L, backoffMillis));
-                        } catch (InterruptedException ie) {
-                            Thread.currentThread().interrupt();
-                            finished = true;
-                            throw new XApiException("Stream interrupted", ie);
+                        sleepBackoff();
+                    }
+
+                    if (keepAliveReceived) {
+                        Runnable onKeepAlive = config.getOnKeepAlive();
+                        if (onKeepAlive != null) {
+                            onKeepAlive.run();
                         }
                     }
                 }
@@ -138,6 +189,25 @@ public final class EventStream<T> implements Iterable<T>, AutoCloseable {
                 return item;
             }
 
+            private void sleepBackoff() {
+                int attempt = retries.getAndIncrement();
+                long backoffMillis =
+                        Math.min(
+                                config.getMaxBackoff().toMillis(),
+                                (long)
+                                        (config.getInitialBackoff().toMillis()
+                                                * Math.pow(2, Math.min(attempt, 30))));
+                try {
+                    if (backoffMillis > 0L) {
+                        Thread.sleep(backoffMillis);
+                    }
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    finished = true;
+                    throw new XApiException("Stream interrupted", ie);
+                }
+            }
+
             private void closeReader() {
                 if (reader != null) {
                     try {
@@ -148,5 +218,106 @@ public final class EventStream<T> implements Iterable<T>, AutoCloseable {
                 }
             }
         };
+    }
+
+    private static boolean isRetryable(XApiException e) {
+        if (e instanceof StreamIdleTimeoutException) {
+            return true;
+        }
+        int status = e.getStatusCode();
+        return status == 0 || status == 429 || status >= 500;
+    }
+
+    /**
+     * Wraps an {@link InputStream} to reset retry state on any received bytes and cancel stalled
+     * reads if no bytes arrive within {@code idleTimeout}.
+     */
+    private static final class ActivityTrackingInputStream extends FilterInputStream {
+        private final Duration idleTimeout;
+        private final long idleTimeoutMillis;
+        private final Runnable onBytesReceived;
+
+        ActivityTrackingInputStream(
+                InputStream in, Duration idleTimeout, Runnable onBytesReceived) {
+            super(in);
+            this.idleTimeout = idleTimeout;
+            this.idleTimeoutMillis =
+                    (idleTimeout != null && !idleTimeout.isZero() && !idleTimeout.isNegative())
+                            ? idleTimeout.toMillis()
+                            : 0L;
+            this.onBytesReceived = onBytesReceived;
+        }
+
+        @Override
+        public int read() throws IOException {
+            AtomicBoolean done = new AtomicBoolean(false);
+            AtomicBoolean timedOut = new AtomicBoolean(false);
+            ScheduledFuture<?> watchdog = scheduleWatchdog(done, timedOut);
+            try {
+                int b = in.read();
+                if (done.compareAndSet(false, true)) {
+                    if (b >= 0 && onBytesReceived != null) {
+                        onBytesReceived.run();
+                    }
+                    return b;
+                }
+                throw new StreamIdleTimeoutException(idleTimeout);
+            } catch (IOException e) {
+                if (timedOut.get()) {
+                    throw new StreamIdleTimeoutException(idleTimeout, e);
+                }
+                throw e;
+            } finally {
+                done.set(true);
+                if (watchdog != null) {
+                    watchdog.cancel(false);
+                }
+            }
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            AtomicBoolean done = new AtomicBoolean(false);
+            AtomicBoolean timedOut = new AtomicBoolean(false);
+            ScheduledFuture<?> watchdog = scheduleWatchdog(done, timedOut);
+            try {
+                int n = in.read(b, off, len);
+                if (done.compareAndSet(false, true)) {
+                    if (n > 0 && onBytesReceived != null) {
+                        onBytesReceived.run();
+                    }
+                    return n;
+                }
+                throw new StreamIdleTimeoutException(idleTimeout);
+            } catch (IOException e) {
+                if (timedOut.get()) {
+                    throw new StreamIdleTimeoutException(idleTimeout, e);
+                }
+                throw e;
+            } finally {
+                done.set(true);
+                if (watchdog != null) {
+                    watchdog.cancel(false);
+                }
+            }
+        }
+
+        private ScheduledFuture<?> scheduleWatchdog(AtomicBoolean done, AtomicBoolean timedOut) {
+            if (idleTimeoutMillis <= 0L) {
+                return null;
+            }
+            return IdleTimerHolder.SCHEDULER.schedule(
+                    () -> {
+                        if (done.compareAndSet(false, true)) {
+                            timedOut.set(true);
+                            try {
+                                in.close();
+                            } catch (IOException ignored) {
+                            }
+                        }
+                    },
+                    idleTimeoutMillis,
+                    TimeUnit.MILLISECONDS);
+        }
     }
 }

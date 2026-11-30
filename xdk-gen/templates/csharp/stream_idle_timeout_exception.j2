@@ -1,0 +1,20 @@
+using System;
+
+namespace Xdk.Streaming;
+
+/// <summary>
+/// Thrown when no data or keep-alive heartbeat arrives on a stream within <see cref="StreamOptions.IdleTimeout"/>.
+/// </summary>
+public sealed class StreamIdleTimeoutException : XApiException
+{
+    public TimeSpan IdleTimeout { get; }
+
+    public StreamIdleTimeoutException(TimeSpan idleTimeout, Exception? innerException = null)
+        : base(
+            $"No data or keep-alive received for {(long)idleTimeout.TotalMilliseconds}ms",
+            0,
+            innerException: innerException)
+    {
+        IdleTimeout = idleTimeout;
+    }
+}

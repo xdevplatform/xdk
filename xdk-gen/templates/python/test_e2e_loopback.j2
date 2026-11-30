@@ -15,7 +15,7 @@ import pytest
 import requests
 
 from examples.mock_x_api_server import MockResponse, MockXApiServer, RecordedRequest
-from xdk import Client, Cursor, OAuth1, OAuth2PKCEAuth, StreamConfig
+from xdk import Client, Cursor, OAuth1, OAuth2PKCEAuth, StreamConfig, StreamIdleTimeoutError
 from xdk.posts.models import CreateRequest
 
 
@@ -434,3 +434,87 @@ class TestClientLoopbackE2E:
             client.general.get_open_api_spec()
             spec_req = next(r for r in server.requests if r.path == "/2/openapi.json")
             assert spec_req.first_header("authorization") is None
+
+    def test_stream_keep_alive_idle_timeout_and_retry_reset(self) -> None:
+        from unittest.mock import MagicMock
+        from xdk.streaming import StreamError, stream_with_retry
+
+        # 1. Heartbeats invoke on_keep_alive and reset retry_count across stalls
+        heartbeats = 0
+        reconnects: List[int] = []
+        closed_responses = 0
+
+        class FakeResponse:
+            def __init__(self, chunks):
+                self._chunks = chunks
+                self.status_code = 200
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def iter_content(self, chunk_size=1024, decode_unicode=False):
+                for item in self._chunks:
+                    if isinstance(item, Exception):
+                        raise item
+                    yield item
+
+            def close(self) -> None:
+                nonlocal closed_responses
+                closed_responses += 1
+
+        # Conn 1 stalls immediately (retry 1/1), Conn 2 sends heartbeat then stalls (resets -> retry 1/1),
+        # Conn 3 sends heartbeats + post + clean EOF.
+        responses = iter(
+            [
+                FakeResponse([requests.exceptions.ReadTimeout("stalled 1")]),
+                FakeResponse([b"\r\n", requests.exceptions.ReadTimeout("stalled 2")]),
+                FakeResponse([b"\r\n{}\n", b'{"data":{"id":"p1","text":"ok"}}\n']),
+            ]
+        )
+        seen_timeouts: List[object] = []
+        session = MagicMock()
+
+        def fake_get(url, **kwargs):
+            seen_timeouts.append(kwargs.get("timeout"))
+            return next(responses)
+
+        session.get.side_effect = fake_get
+
+        cfg = StreamConfig(
+            max_retries=1,
+            initial_backoff=0.0,
+            max_backoff=0.0,
+            jitter=False,
+            idle_timeout=0.05,
+            reconnect_on_close=False,
+            on_keep_alive=lambda: _inc_hb(),
+            on_reconnect=lambda attempt, _delay: reconnects.append(attempt),
+        )
+
+        def _inc_hb() -> None:
+            nonlocal heartbeats
+            heartbeats += 1
+
+        items = list(stream_with_retry(session, "get", "https://api.x.com/2/tweets/search/stream", config=cfg))
+        assert len(items) == 1
+        assert items[0]["data"]["id"] == "p1"
+        assert heartbeats == 3  # 1 on conn 2 + 2 (\r\n and {}) on conn 3
+        assert reconnects == [1, 1], "Heartbeats must reset retry_count between stalls"
+        assert closed_responses == 3
+        assert seen_timeouts == [(30.0, 0.05)] * 3
+
+        # 2. When max_retries == 0, idle timeout raises StreamIdleTimeoutError directly
+        err_session = MagicMock()
+        err_session.get.return_value = FakeResponse([requests.exceptions.ReadTimeout("silent")])
+        with pytest.raises(StreamIdleTimeoutError) as exc_info:
+            list(
+                stream_with_retry(
+                    err_session,
+                    "get",
+                    "https://api.x.com/2/tweets/search/stream",
+                    config=StreamConfig(max_retries=0, idle_timeout=0.05),
+                )
+            )
+        assert exc_info.value.idle_timeout == 0.05
+        assert isinstance(exc_info.value, StreamError)
+
