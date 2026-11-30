@@ -135,11 +135,19 @@ public final class EventStream<T> implements Iterable<T>, AutoCloseable {
                             retries.set(0);
                             return true;
                         }
-                    } catch (StreamIdleTimeoutException e) {
+                    } catch (IllegalStateException e) {
+                        closeReader();
+                        finished = true;
+                        throw e;
+                    } catch (XApiException e) {
                         closeReader();
                         if (closed) {
                             finished = true;
                             return false;
+                        }
+                        if (!isRetryable(e)) {
+                            finished = true;
+                            throw e;
                         }
                         int maxRetries = config.getMaxRetries();
                         if (maxRetries == 0 || (maxRetries > 0 && retries.get() >= maxRetries)) {
@@ -147,9 +155,6 @@ public final class EventStream<T> implements Iterable<T>, AutoCloseable {
                             throw e;
                         }
                         sleepBackoff();
-                    } catch (XApiException e) {
-                        closeReader();
-                        throw e;
                     } catch (Exception e) {
                         closeReader();
                         if (closed) {
@@ -213,6 +218,14 @@ public final class EventStream<T> implements Iterable<T>, AutoCloseable {
                 }
             }
         };
+    }
+
+    private static boolean isRetryable(XApiException e) {
+        if (e instanceof StreamIdleTimeoutException) {
+            return true;
+        }
+        int status = e.getStatusCode();
+        return status == 0 || status == 429 || status >= 500;
     }
 
     /**

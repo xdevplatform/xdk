@@ -66,7 +66,11 @@ public sealed class EventStream<T> : IAsyncEnumerable<T>, IAsyncDisposable, IDis
                     bufferSize: 4096,
                     leaveOpen: false);
             }
-            catch (XApiException)
+            catch (XApiException ex) when (!IsRetryable(ex))
+            {
+                throw;
+            }
+            catch (InvalidOperationException)
             {
                 throw;
             }
@@ -142,9 +146,9 @@ public sealed class EventStream<T> : IAsyncEnumerable<T>, IAsyncDisposable, IDis
                 {
                     yield break;
                 }
-                if (lastException is StreamIdleTimeoutException idleEx)
+                if (lastException is XApiException apiEx)
                 {
-                    throw idleEx;
+                    throw apiEx;
                 }
                 throw new XApiException(
                     $"Stream failed: {lastException.Message}",
@@ -179,6 +183,9 @@ public sealed class EventStream<T> : IAsyncEnumerable<T>, IAsyncDisposable, IDis
         Dispose();
         return ValueTask.CompletedTask;
     }
+
+    private static bool IsRetryable(XApiException ex) =>
+        ex is StreamIdleTimeoutException || ex.Status == 0 || ex.Status == 429 || ex.Status >= 500;
 
     /// <summary>
     /// Wraps a stream to reset retry counts on any received bytes and enforce a per-read idle

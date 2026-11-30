@@ -345,6 +345,79 @@ public class XClientCoreTest {
         assertEquals(Arrays.asList("c1", "c2"), ids);
     }
 
+    @Test
+    void eventStreamRetriesTransientConnectXApiExceptionsAndFailsFastOn401() {
+        XClient client = XClient.builder().bearerToken("token").build();
+        AtomicInteger attempts = new AtomicInteger(0);
+        List<JsonNode> items = new ArrayList<>();
+        try (EventStream<JsonNode> stream =
+                new EventStream<>(
+                        () -> {
+                            int n = attempts.incrementAndGet();
+                            if (n == 1) {
+                                return blockingStream(null);
+                            }
+                            if (n == 2) {
+                                throw new XApiException("Network error", null);
+                            }
+                            if (n == 3) {
+                                throw new XApiException(
+                                        "Too Many Requests", 429, Collections.emptyMap(), "", null);
+                            }
+                            if (n == 4) {
+                                throw new XApiException(
+                                        "Service Unavailable", 503, Collections.emptyMap(), "", null);
+                            }
+                            return new ByteArrayInputStream(
+                                    "{\"data\":{\"id\":\"after-outage\"}}\n"
+                                            .getBytes(StandardCharsets.UTF_8));
+                        },
+                        client.getObjectMapper(),
+                        JsonNode.class,
+                        StreamConfig.builder()
+                                .maxRetries(5)
+                                .initialBackoff(Duration.ofMillis(5))
+                                .maxBackoff(Duration.ofMillis(10))
+                                .idleTimeout(Duration.ofMillis(50))
+                                .build())) {
+            for (JsonNode item : stream) {
+                items.add(item);
+            }
+        }
+        assertEquals(5, attempts.get());
+        assertEquals(1, items.size());
+        assertEquals("after-outage", items.get(0).get("data").get("id").asText());
+
+        // Non-retryable 401 must fail immediately without retrying
+        AtomicInteger authAttempts = new AtomicInteger(0);
+        XApiException authEx =
+                assertThrows(
+                        XApiException.class,
+                        () -> {
+                            try (EventStream<JsonNode> stream =
+                                    new EventStream<>(
+                                            () -> {
+                                                authAttempts.incrementAndGet();
+                                                throw new XApiException(
+                                                        "Unauthorized",
+                                                        401,
+                                                        Collections.emptyMap(),
+                                                        "",
+                                                        null);
+                                            },
+                                            client.getObjectMapper(),
+                                            JsonNode.class,
+                                            StreamConfig.builder()
+                                                    .maxRetries(3)
+                                                    .initialBackoff(Duration.ofMillis(5))
+                                                    .build())) {
+                                stream.iterator().hasNext();
+                            }
+                        });
+        assertEquals(401, authEx.getStatusCode());
+        assertEquals(1, authAttempts.get());
+    }
+
     private static InputStream blockingStream(byte[] initialBytes) {
         return blockingStream(initialBytes, new AtomicBoolean(false));
     }

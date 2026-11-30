@@ -295,6 +295,77 @@ public class XClientCoreTests
         Assert.Equal(new[] { "c1", "c2" }, ids);
     }
 
+    [Fact]
+    public async Task EventStreamRetriesTransientConnectXApiExceptionsAndFailsFastOn401()
+    {
+        var attempts = 0;
+        await using var stream = new EventStream<JsonElement>(
+            _ =>
+            {
+                var n = Interlocked.Increment(ref attempts);
+                if (n == 1)
+                {
+                    return Task.FromResult<Stream>(new SilentStallStream(null));
+                }
+                if (n == 2)
+                {
+                    throw new XApiException("Request failed: DNS failure", 0);
+                }
+                if (n == 3)
+                {
+                    throw new XApiException("Too Many Requests", HttpStatusCode.TooManyRequests);
+                }
+                if (n == 4)
+                {
+                    throw new XApiException("Service Unavailable", HttpStatusCode.ServiceUnavailable);
+                }
+                return Task.FromResult<Stream>(
+                    new MemoryStream(Encoding.UTF8.GetBytes("{\"data\":{\"id\":\"after-outage\"}}\n")));
+            },
+            new JsonSerializerOptions(),
+            new StreamOptions
+            {
+                MaxRetries = 5,
+                InitialBackoff = TimeSpan.FromMilliseconds(5),
+                MaxBackoff = TimeSpan.FromMilliseconds(10),
+                IdleTimeout = TimeSpan.FromMilliseconds(50),
+            });
+
+        var items = new List<JsonElement>();
+        await foreach (var item in stream)
+        {
+            items.Add(item);
+        }
+
+        Assert.Equal(5, attempts);
+        Assert.Single(items);
+        Assert.Equal("after-outage", items[0].GetProperty("data").GetProperty("id").GetString());
+
+        // Non-retryable 401 must fail immediately without retrying
+        var authAttempts = 0;
+        await using var authFailStream = new EventStream<JsonElement>(
+            _ =>
+            {
+                Interlocked.Increment(ref authAttempts);
+                throw new XApiException("Unauthorized", HttpStatusCode.Unauthorized);
+            },
+            new JsonSerializerOptions(),
+            new StreamOptions
+            {
+                MaxRetries = 3,
+                InitialBackoff = TimeSpan.FromMilliseconds(5),
+            });
+
+        var ex = await Assert.ThrowsAsync<XApiException>(async () =>
+        {
+            await foreach (var _ in authFailStream)
+            {
+            }
+        });
+        Assert.Equal(HttpStatusCode.Unauthorized, ex.StatusCode);
+        Assert.Equal(1, authAttempts);
+    }
+
     private sealed class SilentStallStream : Stream
     {
         private readonly byte[]? _initial;
