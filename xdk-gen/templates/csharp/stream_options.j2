@@ -3,7 +3,7 @@ using System;
 namespace Xdk.Streaming;
 
 /// <summary>
-/// Options controlling reconnection and timeouts on streaming endpoints.
+/// Options controlling reconnection, keep-alive callbacks, and timeouts on streaming endpoints.
 /// </summary>
 public sealed class StreamOptions
 {
@@ -11,4 +11,21 @@ public sealed class StreamOptions
     public TimeSpan InitialBackoff { get; set; } = TimeSpan.FromSeconds(1);
     public TimeSpan MaxBackoff { get; set; } = TimeSpan.FromSeconds(64);
     public TimeSpan? Timeout { get; set; }
+
+    /// <summary>
+    /// Reconnect (or throw <see cref="StreamIdleTimeoutException"/> when retries are disabled or
+    /// exhausted) if no data or 20-second keep-alive heartbeat arrives within this duration
+    /// (for example, <c>TimeSpan.FromSeconds(60)</c>). Disabled when <c>null</c> or non-positive.
+    /// </summary>
+    public TimeSpan? IdleTimeout { get; set; }
+
+    /// <summary>
+    /// Reconnect with backoff when the server closes the stream cleanly (EOF). Defaults to <c>false</c>.
+    /// </summary>
+    public bool ReconnectOnClose { get; set; }
+
+    /// <summary>
+    /// Optional callback invoked whenever the X API sends a keep-alive heartbeat (bare newline or <c>{}</c>).
+    /// </summary>
+    public Action? OnKeepAlive { get; set; }
 }

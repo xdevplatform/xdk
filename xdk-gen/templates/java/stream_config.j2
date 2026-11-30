@@ -3,24 +3,42 @@ package com.x.xdk.streaming;
 import java.time.Duration;
 
 /**
- * Configuration for streaming endpoints, including timeouts and reconnection backoff.
+ * Configuration for streaming endpoints, including timeouts, keep-alive callbacks, and reconnection
+ * backoff.
  */
 public final class StreamConfig {
     private final int maxRetries;
     private final Duration initialBackoff;
     private final Duration maxBackoff;
     private final Duration timeout;
+    private final Duration idleTimeout;
+    private final boolean reconnectOnClose;
+    private final Runnable onKeepAlive;
 
     public StreamConfig() {
-        this(3, Duration.ofSeconds(1), Duration.ofSeconds(64), null);
+        this(3, Duration.ofSeconds(1), Duration.ofSeconds(64), null, null, false, null);
     }
 
     public StreamConfig(
             int maxRetries, Duration initialBackoff, Duration maxBackoff, Duration timeout) {
+        this(maxRetries, initialBackoff, maxBackoff, timeout, null, false, null);
+    }
+
+    public StreamConfig(
+            int maxRetries,
+            Duration initialBackoff,
+            Duration maxBackoff,
+            Duration timeout,
+            Duration idleTimeout,
+            boolean reconnectOnClose,
+            Runnable onKeepAlive) {
         this.maxRetries = maxRetries;
         this.initialBackoff = initialBackoff != null ? initialBackoff : Duration.ofSeconds(1);
         this.maxBackoff = maxBackoff != null ? maxBackoff : Duration.ofSeconds(64);
         this.timeout = timeout;
+        this.idleTimeout = idleTimeout;
+        this.reconnectOnClose = reconnectOnClose;
+        this.onKeepAlive = onKeepAlive;
     }
 
     public static Builder builder() {
@@ -43,11 +61,26 @@ public final class StreamConfig {
         return timeout;
     }
 
+    public Duration getIdleTimeout() {
+        return idleTimeout;
+    }
+
+    public boolean isReconnectOnClose() {
+        return reconnectOnClose;
+    }
+
+    public Runnable getOnKeepAlive() {
+        return onKeepAlive;
+    }
+
     public static final class Builder {
         private int maxRetries = 3;
         private Duration initialBackoff = Duration.ofSeconds(1);
         private Duration maxBackoff = Duration.ofSeconds(64);
         private Duration timeout = null;
+        private Duration idleTimeout = null;
+        private boolean reconnectOnClose = false;
+        private Runnable onKeepAlive = null;
 
         public Builder maxRetries(int maxRetries) {
             this.maxRetries = maxRetries;
@@ -69,8 +102,43 @@ public final class StreamConfig {
             return this;
         }
 
+        /**
+         * Reconnect (or throw {@link StreamIdleTimeoutException} when retries are disabled or
+         * exhausted) if no data or 20-second keep-alive heartbeat arrives within this duration
+         * (for example, {@code Duration.ofSeconds(60)}). Disabled when {@code null} or non-positive.
+         */
+        public Builder idleTimeout(Duration idleTimeout) {
+            this.idleTimeout = idleTimeout;
+            return this;
+        }
+
+        /**
+         * Reconnect with backoff when the server closes the stream cleanly (EOF). Defaults to
+         * {@code false}.
+         */
+        public Builder reconnectOnClose(boolean reconnectOnClose) {
+            this.reconnectOnClose = reconnectOnClose;
+            return this;
+        }
+
+        /**
+         * Optional callback invoked whenever the X API sends a keep-alive heartbeat (bare newline
+         * or {@code {}}).
+         */
+        public Builder onKeepAlive(Runnable onKeepAlive) {
+            this.onKeepAlive = onKeepAlive;
+            return this;
+        }
+
         public StreamConfig build() {
-            return new StreamConfig(maxRetries, initialBackoff, maxBackoff, timeout);
+            return new StreamConfig(
+                    maxRetries,
+                    initialBackoff,
+                    maxBackoff,
+                    timeout,
+                    idleTimeout,
+                    reconnectOnClose,
+                    onKeepAlive);
         }
     }
 }

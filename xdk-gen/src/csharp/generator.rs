@@ -80,6 +80,7 @@ language! {
         render "oauth2_token" => "src/Xdk/Auth/OAuth2Token.cs",
         render "paginator" => "src/Xdk/Paginator.cs",
         render "stream_options" => "src/Xdk/Streaming/StreamOptions.cs",
+        render "stream_idle_timeout_exception" => "src/Xdk/Streaming/StreamIdleTimeoutException.cs",
         render "event_stream" => "src/Xdk/Streaming/EventStream.cs",
         render "sdk_csproj" => "src/Xdk/Xdk.csproj",
         render "examples_csproj" => "examples/Xdk.Examples/Xdk.Examples.csproj",

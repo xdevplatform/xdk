@@ -136,6 +136,247 @@ public class XClientCoreTests
         Assert.Equal("Bonjour 🚀 café", items[0].GetProperty("data").GetProperty("text").GetString());
     }
 
+    [Fact]
+    public async Task EventStreamInvokesOnKeepAliveForHeartbeats()
+    {
+        var payload = Encoding.UTF8.GetBytes("\r\n\n{}\n{\"data\":{\"id\":\"1\"}}\n");
+        var heartbeats = 0;
+
+        await using var stream = new EventStream<JsonElement>(
+            _ => Task.FromResult<Stream>(new MemoryStream(payload)),
+            new JsonSerializerOptions(),
+            new StreamOptions
+            {
+                MaxRetries = 0,
+                OnKeepAlive = () => Interlocked.Increment(ref heartbeats),
+            });
+
+        var items = new List<JsonElement>();
+        await foreach (var item in stream)
+        {
+            items.Add(item);
+        }
+
+        Assert.Equal(3, heartbeats);
+        Assert.Single(items);
+        Assert.Equal("1", items[0].GetProperty("data").GetProperty("id").GetString());
+    }
+
+    [Fact]
+    public async Task EventStreamIdleTimeoutReconnectsAndResetsRetriesOnHeartbeats()
+    {
+        var connections = 0;
+        var heartbeats = 0;
+
+        await using var stream = new EventStream<JsonElement>(
+            _ =>
+            {
+                var n = Interlocked.Increment(ref connections);
+                if (n == 1)
+                {
+                    return Task.FromResult<Stream>(new SilentStallStream(null));
+                }
+                if (n == 2)
+                {
+                    return Task.FromResult<Stream>(new SilentStallStream(Encoding.UTF8.GetBytes("\r\n")));
+                }
+                return Task.FromResult<Stream>(
+                    new MemoryStream(Encoding.UTF8.GetBytes("{\"data\":{\"id\":\"recovered\"}}\n")));
+            },
+            new JsonSerializerOptions(),
+            new StreamOptions
+            {
+                MaxRetries = 1,
+                InitialBackoff = TimeSpan.FromMilliseconds(5),
+                MaxBackoff = TimeSpan.FromMilliseconds(10),
+                IdleTimeout = TimeSpan.FromMilliseconds(60),
+                OnKeepAlive = () => Interlocked.Increment(ref heartbeats),
+            });
+
+        var items = new List<JsonElement>();
+        await foreach (var item in stream)
+        {
+            items.Add(item);
+        }
+
+        Assert.Equal(3, connections);
+        Assert.Equal(1, heartbeats);
+        Assert.Single(items);
+        Assert.Equal("recovered", items[0].GetProperty("data").GetProperty("id").GetString());
+    }
+
+    [Fact]
+    public async Task EventStreamIdleTimeoutThrowsWhenRetriesDisabled()
+    {
+        var stallStream = new SilentStallStream(null);
+        await using var stream = new EventStream<JsonElement>(
+            _ => Task.FromResult<Stream>(stallStream),
+            new JsonSerializerOptions(),
+            new StreamOptions
+            {
+                MaxRetries = 0,
+                IdleTimeout = TimeSpan.FromMilliseconds(50),
+            });
+
+        var ex = await Assert.ThrowsAsync<StreamIdleTimeoutException>(async () =>
+        {
+            await foreach (var _ in stream)
+            {
+            }
+        });
+        Assert.Equal(TimeSpan.FromMilliseconds(50), ex.IdleTimeout);
+        Assert.True(stallStream.Disposed);
+    }
+
+    [Fact]
+    public async Task EventStreamStaysConnectedWhileHeartbeatsArriveFasterThanIdleTimeout()
+    {
+        var heartbeats = 0;
+        var timedStream = new ScheduledChunksStream(
+            new[]
+            {
+                (25, "\r\n"),
+                (25, "\r\n"),
+                (25, "\r\n"),
+                (25, "\r\n"),
+                (25, "{\"data\":{\"id\":\"alive\"}}\n"),
+            });
+
+        await using var stream = new EventStream<JsonElement>(
+            _ => Task.FromResult<Stream>(timedStream),
+            new JsonSerializerOptions(),
+            new StreamOptions
+            {
+                MaxRetries = 0,
+                IdleTimeout = TimeSpan.FromMilliseconds(120),
+                OnKeepAlive = () => Interlocked.Increment(ref heartbeats),
+            });
+
+        var items = new List<JsonElement>();
+        await foreach (var item in stream)
+        {
+            items.Add(item);
+        }
+
+        Assert.Equal(4, heartbeats);
+        Assert.Single(items);
+        Assert.Equal("alive", items[0].GetProperty("data").GetProperty("id").GetString());
+    }
+
+    [Fact]
+    public async Task EventStreamReconnectOnCloseReopensAfterCleanEof()
+    {
+        var connections = 0;
+        await using var stream = new EventStream<JsonElement>(
+            _ =>
+            {
+                var n = Interlocked.Increment(ref connections);
+                var bytes = Encoding.UTF8.GetBytes("{\"data\":{\"id\":\"c" + n + "\"}}\n");
+                return Task.FromResult<Stream>(new MemoryStream(bytes));
+            },
+            new JsonSerializerOptions(),
+            new StreamOptions
+            {
+                MaxRetries = 2,
+                InitialBackoff = TimeSpan.FromMilliseconds(5),
+                ReconnectOnClose = true,
+            });
+
+        var ids = new List<string>();
+        await foreach (var item in stream)
+        {
+            ids.Add(item.GetProperty("data").GetProperty("id").GetString()!);
+            if (ids.Count == 2)
+            {
+                break;
+            }
+        }
+
+        Assert.Equal(new[] { "c1", "c2" }, ids);
+    }
+
+    private sealed class SilentStallStream : Stream
+    {
+        private readonly byte[]? _initial;
+        private int _pos;
+        public bool Disposed { get; private set; }
+
+        public SilentStallStream(byte[]? initial)
+        {
+            _initial = initial;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_initial != null && _pos < _initial.Length)
+            {
+                var n = Math.Min(buffer.Length, _initial.Length - _pos);
+                _initial.AsMemory(_pos, n).CopyTo(buffer);
+                _pos += n;
+                return n;
+            }
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+            return 0;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class ScheduledChunksStream : Stream
+    {
+        private readonly Queue<(int DelayMs, byte[] Data)> _chunks = new();
+
+        public ScheduledChunksStream(IEnumerable<(int DelayMs, string Text)> chunks)
+        {
+            foreach (var (delayMs, text) in chunks)
+            {
+                _chunks.Enqueue((delayMs, Encoding.UTF8.GetBytes(text)));
+            }
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_chunks.Count == 0)
+            {
+                return 0;
+            }
+            var (delayMs, data) = _chunks.Dequeue();
+            if (delayMs > 0)
+            {
+                await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+            }
+            var n = Math.Min(buffer.Length, data.Length);
+            data.AsMemory(0, n).CopyTo(buffer);
+            return n;
+        }
+    }
+
     private sealed class SmallChunkStream : Stream
     {
         private readonly byte[] _data;

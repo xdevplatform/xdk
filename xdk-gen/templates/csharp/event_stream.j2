@@ -9,7 +9,8 @@ using System.Threading.Tasks;
 namespace Xdk.Streaming;
 
 /// <summary>
-/// Async NDJSON event stream with incremental UTF-8 decoding and exponential backoff reconnection.
+/// Async NDJSON event stream with incremental UTF-8 decoding, keep-alive callbacks, idle timeout
+/// detection, and exponential backoff reconnection.
 /// </summary>
 public sealed class EventStream<T> : IAsyncEnumerable<T>, IAsyncDisposable, IDisposable
 {
@@ -18,6 +19,7 @@ public sealed class EventStream<T> : IAsyncEnumerable<T>, IAsyncDisposable, IDis
     private readonly StreamOptions _options;
     private readonly CancellationTokenSource _disposeCts = new();
     private Stream? _activeStream;
+    private int _disposed;
 
     public EventStream(
         Func<CancellationToken, Task<Stream>> streamFactory,
@@ -52,8 +54,17 @@ public sealed class EventStream<T> : IAsyncEnumerable<T>, IAsyncDisposable, IDis
                     yield break;
                 }
                 _activeStream = stream;
+                var monitored = new ActivityTrackingStream(
+                    stream,
+                    _options.IdleTimeout,
+                    () => Volatile.Write(ref retries, 0));
                 // StreamReader decodes UTF-8 incrementally across arbitrary chunk boundaries
-                reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: false);
+                reader = new StreamReader(
+                    monitored,
+                    Encoding.UTF8,
+                    detectEncodingFromByteOrderMarks: false,
+                    bufferSize: 4096,
+                    leaveOpen: false);
             }
             catch (XApiException)
             {
@@ -93,43 +104,58 @@ public sealed class EventStream<T> : IAsyncEnumerable<T>, IAsyncDisposable, IDis
 
                         if (line is null)
                         {
-                            // Clean EOF
-                            yield break;
+                            if (!_options.ReconnectOnClose)
+                            {
+                                yield break;
+                            }
+                            shouldReconnect = true;
+                            break;
                         }
 
                         var trimmed = line.Trim();
                         if (trimmed.Length == 0 || trimmed == "{}")
                         {
+                            Volatile.Write(ref retries, 0);
+                            _options.OnKeepAlive?.Invoke();
                             continue;
                         }
 
                         var item = JsonSerializer.Deserialize<T>(trimmed, _jsonOptions);
                         if (item is not null)
                         {
-                            retries = 0;
+                            Volatile.Write(ref retries, 0);
                             yield return item;
                         }
                     }
                 }
             }
 
-            if (!shouldReconnect)
+            if (!shouldReconnect || ct.IsCancellationRequested)
             {
                 yield break;
             }
 
-            if (_options.MaxRetries == 0 || (_options.MaxRetries > 0 && retries >= _options.MaxRetries))
+            var currentRetries = Volatile.Read(ref retries);
+            if (_options.MaxRetries == 0 || (_options.MaxRetries > 0 && currentRetries >= _options.MaxRetries))
             {
+                if (lastException is null)
+                {
+                    yield break;
+                }
+                if (lastException is StreamIdleTimeoutException idleEx)
+                {
+                    throw idleEx;
+                }
                 throw new XApiException(
-                    $"Stream failed: {lastException?.Message}",
+                    $"Stream failed: {lastException.Message}",
                     0,
                     innerException: lastException);
             }
 
             var delayMs = Math.Min(
                 _options.MaxBackoff.TotalMilliseconds,
-                _options.InitialBackoff.TotalMilliseconds * Math.Pow(2, retries));
-            retries++;
+                _options.InitialBackoff.TotalMilliseconds * Math.Pow(2, Math.Min(currentRetries, 30)));
+            Volatile.Write(ref retries, currentRetries + 1);
             if (delayMs > 0)
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(delayMs), ct).ConfigureAwait(false);
@@ -139,6 +165,10 @@ public sealed class EventStream<T> : IAsyncEnumerable<T>, IAsyncDisposable, IDis
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
         _disposeCts.Cancel();
         _activeStream?.Dispose();
         _disposeCts.Dispose();
@@ -148,5 +178,126 @@ public sealed class EventStream<T> : IAsyncEnumerable<T>, IAsyncDisposable, IDis
     {
         Dispose();
         return ValueTask.CompletedTask;
+    }
+
+    /// <summary>
+    /// Wraps a stream to reset retry counts on any received bytes and enforce a per-read idle
+    /// timeout when configured.
+    /// </summary>
+    private sealed class ActivityTrackingStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly TimeSpan? _idleTimeout;
+        private readonly Action? _onBytesReceived;
+
+        public ActivityTrackingStream(Stream inner, TimeSpan? idleTimeout, Action? onBytesReceived)
+        {
+            _inner = inner;
+            _idleTimeout = idleTimeout is { } t && t > TimeSpan.Zero ? t : null;
+            _onBytesReceived = onBytesReceived;
+        }
+
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+        public override void Flush() => _inner.Flush();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var n = _inner.Read(buffer, offset, count);
+            if (n > 0)
+            {
+                _onBytesReceived?.Invoke();
+            }
+            return n;
+        }
+
+        public override Task<int> ReadAsync(
+            byte[] buffer,
+            int offset,
+            int count,
+            CancellationToken cancellationToken)
+        {
+            return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        }
+
+        public override async ValueTask<int> ReadAsync(
+            Memory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            if (_idleTimeout is not { } idle)
+            {
+                var n = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                if (n > 0)
+                {
+                    _onBytesReceived?.Invoke();
+                }
+                return n;
+            }
+
+            using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var completed = 0;
+            var timedOut = 0;
+            using var reg = idleCts.Token.Register(() =>
+            {
+                if (!cancellationToken.IsCancellationRequested
+                    && Interlocked.CompareExchange(ref completed, 1, 0) == 0)
+                {
+                    Volatile.Write(ref timedOut, 1);
+                    try
+                    {
+                        _inner.Dispose();
+                    }
+                    catch
+                    {
+                    }
+                }
+            });
+            idleCts.CancelAfter(idle);
+
+            try
+            {
+                var n = await _inner.ReadAsync(buffer, idleCts.Token).ConfigureAwait(false);
+                if (Interlocked.CompareExchange(ref completed, 1, 0) == 0)
+                {
+                    if (n > 0)
+                    {
+                        _onBytesReceived?.Invoke();
+                    }
+                    return n;
+                }
+                throw new StreamIdleTimeoutException(idle);
+            }
+            catch (Exception ex) when (
+                Volatile.Read(ref timedOut) == 1
+                || (!cancellationToken.IsCancellationRequested && idleCts.IsCancellationRequested))
+            {
+                throw new StreamIdleTimeoutException(idle, ex);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _inner.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            await _inner.DisposeAsync().ConfigureAwait(false);
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
     }
 }
