@@ -9,7 +9,7 @@ python = "0.13.0"
 typescript = "0.9.0"
 
 # Java SDK version
-java = "0.2.0"
+java = "0.3.0"
 
 # C# SDK version
 csharp = "0.2.0"
