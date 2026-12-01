@@ -7,6 +7,11 @@
 #   - New endpoints -> minor bump
 #   - Breaking API changes -> minor bump (while 0.x.y) / major bump (>=1.0.0)
 #
+# Java (com.x:xdk) is compiled and tested on every spec change, but excluded from
+# hourly auto-publishing by default so we stay within Maven Central / Sonatype
+# Central Portal's free-tier monthly org cap (7 releases / 80 MB across com.x).
+# Release Java manually via Release SDK (release.yml) or pass include_java=true.
+#
 # Safety invariants:
 #   1. Fetches and validates a single pinned OpenAPI snapshot for the entire run.
 #   2. Generates, compiles, tests, and dry-run packages ALL 4 SDKs + Mintlify
@@ -24,6 +29,10 @@ on:
     inputs:
       dry_run:
         description: "Dry run (classify diff, generate, and test all 4 SDKs without committing or pushing)"
+        type: boolean
+        default: false
+      include_java:
+        description: "Also bump and publish Java SDK (excluded by default to preserve Maven Central free-tier monthly quota)"
         type: boolean
         default: false
       force_bump:
@@ -60,8 +69,9 @@ jobs:
       summary: ${{ steps.classify.outputs.summary }}
       python_bump: ${{ steps.classify.outputs.python_bump }}
       typescript_bump: ${{ steps.classify.outputs.typescript_bump }}
-      java_bump: ${{ steps.classify.outputs.java_bump }}
+      java_bump: ${{ inputs.include_java == true && steps.classify.outputs.java_bump || 'skipped' }}
       csharp_bump: ${{ steps.classify.outputs.csharp_bump }}
+      include_java: ${{ inputs.include_java == true && 'true' || 'false' }}
       python_version: ${{ steps.versions.outputs.python }}
       typescript_version: ${{ steps.versions.outputs.typescript }}
       java_version: ${{ steps.versions.outputs.java }}
@@ -108,7 +118,7 @@ jobs:
           if [ "${{ steps.classify.outputs.typescript_bump }}" != "none" ]; then
             ./scripts/version.sh typescript "${{ steps.classify.outputs.typescript_bump }}"
           fi
-          if [ "${{ steps.classify.outputs.java_bump }}" != "none" ]; then
+          if [ "${{ inputs.include_java == true }}" = "true" ] && [ "${{ steps.classify.outputs.java_bump }}" != "none" ]; then
             ./scripts/version.sh java "${{ steps.classify.outputs.java_bump }}"
           fi
           if [ "${{ steps.classify.outputs.csharp_bump }}" != "none" ]; then
@@ -394,6 +404,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       RELEASE_SUMMARY: ${{ needs.detect.outputs.summary }}
+      INCLUDE_JAVA: ${{ needs.detect.outputs.include_java }}
       PYTHON_VERSION: ${{ needs.detect.outputs.python_version }}
       TYPESCRIPT_VERSION: ${{ needs.detect.outputs.typescript_version }}
       JAVA_VERSION: ${{ needs.detect.outputs.java_version }}
@@ -413,7 +424,11 @@ jobs:
         run: |
           set -euo pipefail
           missing=0
-          for var in SDK_DEPLOY_KEY_PYTHON SDK_DEPLOY_KEY_TYPESCRIPT SDK_DEPLOY_KEY_JAVA SDK_DEPLOY_KEY_CSHARP; do
+          required_vars=(SDK_DEPLOY_KEY_PYTHON SDK_DEPLOY_KEY_TYPESCRIPT SDK_DEPLOY_KEY_CSHARP)
+          if [ "$INCLUDE_JAVA" = "true" ]; then
+            required_vars+=(SDK_DEPLOY_KEY_JAVA)
+          fi
+          for var in "${required_vars[@]}"; do
             if [ -z "${!var:-}" ]; then
               echo "::error::Required secret ${var} is not configured"
               missing=1
@@ -498,6 +513,7 @@ jobs:
           fi
 
       - name: Push Java SDK to xdevplatform/xdk-java
+        if: needs.detect.outputs.include_java == 'true'
         env:
           SSH_DEPLOY_KEY: ${{ secrets.SDK_DEPLOY_KEY_JAVA }}
         run: |
@@ -539,9 +555,12 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add specs/openapi.json xdk-config.toml
-          git commit \
-            -m "chore(release): auto-bump SDKs for OpenAPI spec update (Python v${PYTHON_VERSION}, TypeScript v${TYPESCRIPT_VERSION}, Java v${JAVA_VERSION}, C# v${CSHARP_VERSION})" \
-            -m "$RELEASE_SUMMARY"
+          if [ "$INCLUDE_JAVA" = "true" ]; then
+            COMMIT_TITLE="chore(release): auto-bump SDKs for OpenAPI spec update (Python v${PYTHON_VERSION}, TypeScript v${TYPESCRIPT_VERSION}, Java v${JAVA_VERSION}, C# v${CSHARP_VERSION})"
+          else
+            COMMIT_TITLE="chore(release): auto-bump SDKs for OpenAPI spec update (Python v${PYTHON_VERSION}, TypeScript v${TYPESCRIPT_VERSION}, C# v${CSHARP_VERSION}; Java manual)"
+          fi
+          git commit -m "$COMMIT_TITLE" -m "$RELEASE_SUMMARY"
           git pull --rebase origin main
           git push origin main
 
@@ -568,10 +587,14 @@ jobs:
             echo ""
             echo "| SDK | Version | Bump |"
             echo "| :--- | :--- | :--- |"
-            echo "| Python (\`xdk\`) | \`v${{ needs.detect.outputs.python_version }}\` | \`${{ needs.detect.outputs.python_bump }}\` |"
-            echo "| TypeScript (\`@xdevplatform/xdk\`) | \`v${{ needs.detect.outputs.typescript_version }}\` | \`${{ needs.detect.outputs.typescript_bump }}\` |"
-            echo "| Java (\`com.x:xdk\`) | \`v${{ needs.detect.outputs.java_version }}\` | \`${{ needs.detect.outputs.java_bump }}\` |"
-            echo "| C# (\`XDevPlatform.Xdk\`) | \`v${{ needs.detect.outputs.csharp_version }}\` | \`${{ needs.detect.outputs.csharp_bump }}\` |"
+            echo "| Python (\`xdk\`) | \`v${PYTHON_VERSION}\` | \`${{ needs.detect.outputs.python_bump }}\` |"
+            echo "| TypeScript (\`@xdevplatform/xdk\`) | \`v${TYPESCRIPT_VERSION}\` | \`${{ needs.detect.outputs.typescript_bump }}\` |"
+            echo "| Java (\`com.x:xdk\`) | \`v${JAVA_VERSION}\` | \`${{ needs.detect.outputs.java_bump }}\` |"
+            echo "| C# (\`XDevPlatform.Xdk\`) | \`v${CSHARP_VERSION}\` | \`${{ needs.detect.outputs.csharp_bump }}\` |"
+            if [ "$INCLUDE_JAVA" != "true" ]; then
+              echo ""
+              echo "> Note: Java (\`com.x:xdk\`) was compiled and tested against the new spec, but publishing is kept manual via **Release SDK** to stay within Maven Central's free-tier monthly quota (7 releases / 80 MB across \`com.x\`)."
+            fi
             echo ""
             cat /tmp/release-meta/release-notes.md
           } >> "$GITHUB_STEP_SUMMARY"
