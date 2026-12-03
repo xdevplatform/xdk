@@ -1,0 +1,291 @@
+# frozen_string_literal: true
+
+require "json"
+require "net/http"
+require "uri"
+
+module Xdk
+  # Classification of streaming errors for retry decisions.
+  module StreamErrorType
+    CONNECTION_ERROR = :connection_error
+    TIMEOUT = :timeout
+    SERVER_ERROR = :server_error
+    RATE_LIMITED = :rate_limited
+    STREAM_INTERRUPTED = :stream_interrupted
+    AUTHENTICATION_ERROR = :authentication_error
+    CLIENT_ERROR = :client_error
+    FATAL_ERROR = :fatal_error
+
+    RETRYABLE = [
+      CONNECTION_ERROR,
+      TIMEOUT,
+      SERVER_ERROR,
+      RATE_LIMITED,
+      STREAM_INTERRUPTED
+    ].freeze
+  end
+
+  # Raised for streaming failures with retryability classification.
+  class StreamError < Error
+    attr_reader :error_type, :original_exception, :status_code, :response_body
+
+    def initialize(message, error_type:, original_exception: nil, status_code: nil, response_body: nil)
+      super(message)
+      @error_type = error_type
+      @original_exception = original_exception
+      @status_code = status_code
+      @response_body = response_body
+    end
+
+    def retryable?
+      StreamErrorType::RETRYABLE.include?(@error_type)
+    end
+  end
+
+  # Raised when no data or keep-alive heartbeat arrives within idle_timeout.
+  class StreamIdleTimeoutError < StreamError
+    attr_reader :idle_timeout
+
+    def initialize(idle_timeout, original_exception: nil)
+      super(
+        "No data or keep-alive received for #{idle_timeout}s",
+        error_type: StreamErrorType::TIMEOUT,
+        original_exception: original_exception
+      )
+      @idle_timeout = idle_timeout
+    end
+  end
+
+  # Configuration for streaming connections with automatic reconnection and
+  # keep-alive / idle-timeout recovery.
+  class StreamConfig
+    attr_accessor :max_retries, :initial_backoff, :max_backoff, :backoff_multiplier,
+                  :jitter, :timeout, :idle_timeout, :reconnect_on_close,
+                  :on_connect, :on_disconnect, :on_reconnect, :on_error, :on_keep_alive
+
+    def initialize(
+      max_retries: 10,
+      initial_backoff: 1.0,
+      max_backoff: 64.0,
+      backoff_multiplier: 2.0,
+      jitter: true,
+      timeout: nil,
+      idle_timeout: nil,
+      reconnect_on_close: true,
+      on_connect: nil,
+      on_disconnect: nil,
+      on_reconnect: nil,
+      on_error: nil,
+      on_keep_alive: nil
+    )
+      @max_retries = max_retries
+      @initial_backoff = initial_backoff.to_f
+      @max_backoff = max_backoff.to_f
+      @backoff_multiplier = backoff_multiplier.to_f
+      @jitter = jitter
+      @timeout = timeout
+      @idle_timeout = idle_timeout
+      @reconnect_on_close = reconnect_on_close
+      @on_connect = on_connect
+      @on_disconnect = on_disconnect
+      @on_reconnect = on_reconnect
+      @on_error = on_error
+      @on_keep_alive = on_keep_alive
+    end
+  end
+
+  # Streaming connection runner with NDJSON parsing, heartbeat tracking, and
+  # exponential backoff reconnection.
+  module Streaming
+    module_function
+
+    def stream_with_retry(method:, url:, query: nil, headers_factory:, body: nil, config: nil, &block)
+      return enum_for(__method__, method: method, url: url, query: query, headers_factory: headers_factory, body: body, config: config) unless block_given?
+
+      cfg = config || StreamConfig.new
+      full_url = append_query(url, query)
+      retry_count = 0
+
+      loop do
+        begin
+          connected = false
+          stream_once(
+            method: method,
+            url: full_url,
+            headers: headers_factory.call,
+            body: body,
+            config: cfg,
+            on_connected: lambda do
+              connected = true
+              cfg.on_connect&.call
+            end,
+            on_activity: -> { retry_count = 0 },
+            &block
+          )
+          cfg.on_disconnect&.call(nil) if connected
+          break unless cfg.reconnect_on_close && can_retry?(cfg, retry_count)
+
+          retry_count += 1
+          delay = backoff_delay(cfg, retry_count)
+          cfg.on_reconnect&.call(retry_count, delay)
+          sleep(delay) if delay > 0
+        rescue StreamError => e
+          cfg.on_disconnect&.call(e)
+          cfg.on_error&.call(e)
+          raise unless e.retryable? && can_retry?(cfg, retry_count)
+
+          retry_count += 1
+          delay = backoff_delay(cfg, retry_count)
+          cfg.on_reconnect&.call(retry_count, delay)
+          sleep(delay) if delay > 0
+        rescue Net::ReadTimeout => e
+          err = cfg.idle_timeout ? StreamIdleTimeoutError.new(cfg.idle_timeout, original_exception: e) : StreamError.new(e.message, error_type: StreamErrorType::TIMEOUT, original_exception: e)
+          cfg.on_disconnect&.call(err)
+          cfg.on_error&.call(err)
+          raise err unless can_retry?(cfg, retry_count)
+
+          retry_count += 1
+          delay = backoff_delay(cfg, retry_count)
+          cfg.on_reconnect&.call(retry_count, delay)
+          sleep(delay) if delay > 0
+        rescue Net::OpenTimeout, Errno::ETIMEDOUT => e
+          err = StreamError.new(e.message, error_type: StreamErrorType::TIMEOUT, original_exception: e)
+          cfg.on_disconnect&.call(err)
+          cfg.on_error&.call(err)
+          raise err unless can_retry?(cfg, retry_count)
+
+          retry_count += 1
+          delay = backoff_delay(cfg, retry_count)
+          cfg.on_reconnect&.call(retry_count, delay)
+          sleep(delay) if delay > 0
+        rescue IOError, SystemCallError, OpenSSL::SSL::SSLError, EOFError, Net::ProtocolError => e
+          err = StreamError.new(e.message, error_type: StreamErrorType::CONNECTION_ERROR, original_exception: e)
+          cfg.on_disconnect&.call(err)
+          cfg.on_error&.call(err)
+          raise err unless can_retry?(cfg, retry_count)
+
+          retry_count += 1
+          delay = backoff_delay(cfg, retry_count)
+          cfg.on_reconnect&.call(retry_count, delay)
+          sleep(delay) if delay > 0
+        end
+      end
+    end
+
+    def stream_once(method:, url:, headers:, body:, config:, on_connected:, on_activity:)
+      uri = URI.parse(url)
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = uri.scheme == "https"
+      http.open_timeout = config.timeout if config.timeout
+      read_timeout = config.idle_timeout || config.timeout
+      http.read_timeout = read_timeout if read_timeout
+
+      req = build_request(method, uri, headers, body)
+      http.start do |conn|
+        conn.request(req) do |res|
+          status = res.code.to_i
+          unless status.between?(200, 299)
+            resp_body = res.body.to_s
+            raise classify_http_error(status, resp_body)
+          end
+
+          on_connected.call
+          buffer = +""
+          res.read_body do |chunk|
+            next if chunk.nil? || chunk.empty?
+
+            buffer << chunk.dup.force_encoding(Encoding::UTF_8)
+            while (idx = buffer.index("\n"))
+              line = buffer.slice!(0..idx).strip
+              if line.empty?
+                on_activity.call
+                config.on_keep_alive&.call
+                next
+              end
+              begin
+                parsed = JSON.parse(line)
+              rescue JSON::ParserError
+                next
+              end
+              if parsed.is_a?(Hash) && parsed.empty?
+                on_activity.call
+                config.on_keep_alive&.call
+                next
+              end
+              on_activity.call
+              yield(parsed)
+            end
+          end
+
+          trailing = buffer.strip
+          unless trailing.empty?
+            begin
+              parsed = JSON.parse(trailing)
+              if parsed.is_a?(Hash) && parsed.empty?
+                on_activity.call
+                config.on_keep_alive&.call
+              else
+                on_activity.call
+                yield(parsed)
+              end
+            rescue JSON::ParserError
+              # Ignore incomplete trailing fragment at EOF
+            end
+          end
+        end
+      end
+    end
+
+    def build_request(method, uri, headers, body)
+      klass = case method.to_s.upcase
+              when "GET" then Net::HTTP::Get
+              when "POST" then Net::HTTP::Post
+              when "PUT" then Net::HTTP::Put
+              when "DELETE" then Net::HTTP::Delete
+              when "PATCH" then Net::HTTP::Patch
+              else Net::HTTP::Get
+              end
+      req = klass.new(uri.request_uri)
+      req["User-Agent"] = Xdk::USER_AGENT
+      req["Accept"] = "application/json"
+      headers.each { |k, v| req[k] = v.to_s unless v.nil? }
+      req.body = body unless body.nil?
+      req
+    end
+
+    def classify_http_error(status, body)
+      type = case status
+             when 401, 403 then StreamErrorType::AUTHENTICATION_ERROR
+             when 429 then StreamErrorType::RATE_LIMITED
+             when 500..599 then StreamErrorType::SERVER_ERROR
+             when 400..499 then StreamErrorType::CLIENT_ERROR
+             else StreamErrorType::FATAL_ERROR
+             end
+      StreamError.new(
+        "Streaming HTTP #{status}: #{body[0, 300]}",
+        error_type: type,
+        status_code: status,
+        response_body: body
+      )
+    end
+
+    def can_retry?(config, retry_count)
+      config.max_retries < 0 || retry_count < config.max_retries
+    end
+
+    def backoff_delay(config, attempt)
+      base = config.initial_backoff * (config.backoff_multiplier**(attempt - 1))
+      capped = [base, config.max_backoff].min
+      config.jitter ? capped * (0.5 + (rand * 0.5)) : capped
+    end
+
+    def append_query(url, query)
+      return url if query.nil? || query.empty?
+
+      qs = URI.encode_www_form(query)
+      return url if qs.empty?
+
+      url.include?("?") ? "#{url}&#{qs}" : "#{url}?#{qs}"
+    end
+  end
+end

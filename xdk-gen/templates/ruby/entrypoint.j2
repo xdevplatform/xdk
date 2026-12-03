@@ -1,0 +1,13 @@
+# frozen_string_literal: true
+
+require_relative "xdk/version"
+require_relative "xdk/errors"
+require_relative "xdk/http_client"
+require_relative "xdk/oauth1"
+require_relative "xdk/oauth2_pkce"
+require_relative "xdk/paginator"
+require_relative "xdk/streaming"
+{% for tag in tags %}
+require_relative "xdk/clients/{{ tag.import_name }}_client"
+{% endfor %}
+require_relative "xdk/client"

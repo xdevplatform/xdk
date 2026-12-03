@@ -1,0 +1,38 @@
+# frozen_string_literal: true
+
+module Xdk
+  # Cursor-based pagination helper yielding pages lazily via Ruby's Enumerator.
+  module Paginator
+    module_function
+
+    # Extract the next pagination token from an X API response Hash.
+    def extract_next_token(page)
+      return nil unless page.is_a?(Hash)
+
+      meta = page["meta"]
+      return nil unless meta.is_a?(Hash)
+
+      token = meta["next_token"] || meta["pagination_token"]
+      token.nil? || token.to_s.empty? ? nil : token.to_s
+    end
+
+    # Return an Enumerator that fetches pages until next_token is absent or repeats.
+    def paginate(initial_token: nil)
+      Enumerator.new do |yielder|
+        current_token = initial_token
+        seen_tokens = {}
+
+        loop do
+          page = yield(current_token)
+          yielder << page
+
+          next_token = extract_next_token(page)
+          break if next_token.nil? || seen_tokens[next_token]
+
+          seen_tokens[next_token] = true
+          current_token = next_token
+        end
+      end
+    end
+  end
+end

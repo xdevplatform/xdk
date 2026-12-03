@@ -1,0 +1,6 @@
+# frozen_string_literal: true
+
+module Xdk
+  VERSION = {{ version | rb_gem_version | rb_string }}
+  USER_AGENT = "xdk-ruby/{{ version }}"
+end

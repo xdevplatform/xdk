@@ -1,0 +1,161 @@
+# frozen_string_literal: true
+
+require_relative "test_helper"
+
+class E2ELoopbackTest < Minitest::Test
+  def test_regular_get_post_and_binary_over_real_http
+    srv = LoopbackServer.new do |socket, req, _idx|
+      case req[:target]
+      when %r{\A/2/echo\?}
+        write_http_response(
+          socket,
+          status: 200,
+          body: JSON.generate(
+            "method" => req[:method],
+            "target" => req[:target],
+            "auth" => req[:headers]["authorization"],
+            "ua" => req[:headers]["user-agent"]
+          )
+        )
+      when "/2/binary"
+        write_http_response(socket, status: 200, content_type: "application/octet-stream", body: "\x00\x01\xfe\xff".b)
+      else
+        write_http_response(socket, status: 201, body: req[:body])
+      end
+    end
+
+    begin
+      client = Xdk::Client.new(base_url: srv.base_url, bearer_token: "live-bt")
+
+      res = client.execute_request(
+        method: "GET",
+        path: "/2/echo",
+        schemes: ["BearerToken"],
+        query: { "tweet.fields" => "created_at,author_id" }
+      )
+      assert_equal "GET", res["method"]
+      assert_equal "Bearer live-bt", res["auth"]
+      assert_equal Xdk::USER_AGENT, res["ua"]
+      assert_includes res["target"], "tweet.fields=created_at%2Cauthor_id"
+
+      bin = client.execute_request(
+        method: "GET",
+        path: "/2/binary",
+        schemes: ["BearerToken"],
+        binary_response: true
+      )
+      assert_equal Encoding::BINARY, bin.encoding
+      assert_equal "\x00\x01\xfe\xff".b, bin
+
+      created = client.execute_request(
+        method: "POST",
+        path: "/2/create",
+        schemes: ["BearerToken"],
+        body: { "text" => "hello world" }
+      )
+      assert_equal({ "text" => "hello world" }, created)
+    ensure
+      srv.close
+    end
+  end
+
+  def test_streaming_keep_alive_and_reconnect_over_real_http
+    srv = LoopbackServer.new do |socket, _req, idx|
+      if idx == 1
+        write_http_response(socket, status: 503, body: '{"error":"unavailable"}')
+      else
+        socket.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
+        socket.write("\r\n")
+        socket.write("{}\n")
+        socket.write("{\"data\":{\"id\":\"1\",\"text\":\"first\"}}\n")
+        socket.write("{\"data\":{\"id\":\"2\",\"text\":\"second\"}}\n")
+        socket.flush
+      end
+    end
+
+    begin
+      client = Xdk::Client.new(base_url: srv.base_url, bearer_token: "stream-bt")
+      keep_alives = 0
+      reconnects = 0
+      connected = 0
+
+      cfg = Xdk::StreamConfig.new(
+        max_retries: 2,
+        initial_backoff: 0.01,
+        jitter: false,
+        reconnect_on_close: false,
+        on_connect: -> { connected += 1 },
+        on_keep_alive: -> { keep_alives += 1 },
+        on_reconnect: ->(_attempt, _delay) { reconnects += 1 }
+      )
+
+      items = client.execute_stream(
+        method: "GET",
+        path: "/2/tweets/search/stream",
+        schemes: ["BearerToken"],
+        stream_config: cfg
+      ).to_a
+
+      assert_equal 2, items.length
+      assert_equal "first", items[0].dig("data", "text")
+      assert_equal "second", items[1].dig("data", "text")
+      assert_equal 2, keep_alives
+      assert_equal 1, reconnects
+      assert_equal 1, connected
+    ensure
+      srv.close
+    end
+  end
+
+  def test_streaming_idle_timeout_raises_stream_idle_timeout_error
+    srv = LoopbackServer.new do |socket, _req, _idx|
+      socket.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n")
+      socket.flush
+      sleep 1.5
+    end
+
+    begin
+      client = Xdk::Client.new(base_url: srv.base_url, bearer_token: "stream-bt")
+      cfg = Xdk::StreamConfig.new(max_retries: 0, idle_timeout: 0.2, reconnect_on_close: false)
+
+      err = assert_raises(Xdk::StreamIdleTimeoutError) do
+        client.execute_stream(
+          method: "GET",
+          path: "/2/tweets/search/stream",
+          schemes: ["BearerToken"],
+          stream_config: cfg
+        ).to_a
+      end
+      assert_equal 0.2, err.idle_timeout
+      assert_equal Xdk::StreamErrorType::TIMEOUT, err.error_type
+    ensure
+      srv.close
+    end
+  end
+
+  def test_streaming_non_retryable_401_fails_immediately
+    srv = LoopbackServer.new do |socket, _req, _idx|
+      write_http_response(socket, status: 401, body: '{"title":"Unauthorized"}')
+    end
+
+    begin
+      client = Xdk::Client.new(base_url: srv.base_url, bearer_token: "bad-bt")
+      cfg = Xdk::StreamConfig.new(max_retries: 3, initial_backoff: 0.01)
+
+      err = assert_raises(Xdk::StreamError) do
+        client.execute_stream(
+          method: "GET",
+          path: "/2/tweets/search/stream",
+          schemes: ["BearerToken"],
+          stream_config: cfg
+        ).to_a
+      end
+      assert_equal 401, err.status_code
+      assert_equal Xdk::StreamErrorType::AUTHENTICATION_ERROR, err.error_type
+      refute err.retryable?
+      assert_equal 1, srv.requests.length
+    ensure
+      srv.close
+    end
+  end
+end

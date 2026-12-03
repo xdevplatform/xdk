@@ -1,0 +1,42 @@
+# frozen_string_literal: true
+
+require_relative "../test_helper"
+
+class {{ tag.class_name }}PaginationTest < Minitest::Test
+  {% for pagination_test in test_spec.pagination_tests %}
+  def test_paginate_{{ pagination_test.method_name | rb_ident }}
+    item_json = {{ pagination_test.mock_item_json | rb_string }}
+    page1 = "{\"{{ pagination_test.data_field }}\":[#{item_json},#{item_json}],\"meta\":{\"next_token\":\"tok_2\",\"result_count\":2}}"
+    page2 = "{\"{{ pagination_test.data_field }}\":[#{item_json}],\"meta\":{\"result_count\":1}}"
+
+    adapter = MockHttpAdapter.new do |_req, count|
+      Xdk::HttpResponse.new(
+        status: 200,
+        headers: { "content-type" => "application/json" },
+        body: count == 1 ? page1 : page2
+      )
+    end
+
+    client = build_test_client(adapter)
+    kwargs = {}
+    {% for param in pagination_test.required_params %}
+    {% if param.param_type == "integer" %}
+    kwargs[:{{ param.variable_name | rb_ident }}] = 1
+    {% elif param.param_type == "boolean" %}
+    kwargs[:{{ param.variable_name | rb_ident }}] = true
+    {% elif param.param_type == "array" %}
+    kwargs[:{{ param.variable_name | rb_ident }}] = ["item1"]
+    {% else %}
+    kwargs[:{{ param.variable_name | rb_ident }}] = "test_{{ param.variable_name | rb_ident }}"
+    {% endif %}
+    {% endfor %}
+
+    pages = client.{{ tag.property_name | rb_ident }}.{{ pagination_test.method_name | rb_ident }}(**kwargs).take(5)
+    assert_equal 2, pages.length
+    assert_equal 2, adapter.requests.length
+    {% if pagination_test.token_param %}
+    assert_includes adapter.requests[1][:url], "{{ pagination_test.token_param }}=tok_2"
+    {% endif %}
+  end
+  {% endfor %}
+end

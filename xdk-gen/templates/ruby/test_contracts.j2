@@ -1,0 +1,66 @@
+# frozen_string_literal: true
+
+require_relative "../test_helper"
+
+class {{ tag.class_name }}ContractsTest < Minitest::Test
+  {% for contract_test in test_spec.contract_tests %}
+  {% if not contract_test.is_streaming %}
+  def test_contract_{{ contract_test.method_name | rb_ident }}
+    {% if contract_test.is_binary_response %}
+    expected_body = "\x00\x01XDK\xff".b
+    adapter = MockHttpAdapter.new do
+      Xdk::HttpResponse.new(
+        status: {{ contract_test.response_schema.status_code }},
+        headers: { "content-type" => "application/octet-stream" },
+        body: expected_body
+      )
+    end
+    {% else %}
+    mock_json = {{ contract_test.full_response_mock_json | rb_string }}
+    adapter = MockHttpAdapter.new do
+      Xdk::HttpResponse.new(
+        status: {{ contract_test.response_schema.status_code }},
+        headers: { "content-type" => "application/json" },
+        body: mock_json
+      )
+    end
+    {% endif %}
+
+    client = build_test_client(adapter)
+    kwargs = {}
+    {% for param in contract_test.required_params %}
+    {% if param.param_type == "integer" %}
+    kwargs[:{{ param.variable_name | rb_ident }}] = 42
+    {% elif param.param_type == "boolean" %}
+    kwargs[:{{ param.variable_name | rb_ident }}] = true
+    {% elif param.param_type == "array" %}
+    kwargs[:{{ param.variable_name | rb_ident }}] = ["test_item"]
+    {% else %}
+    kwargs[:{{ param.variable_name | rb_ident }}] = "test_{{ param.variable_name | rb_ident }}"
+    {% endif %}
+    {% endfor %}
+    {% if contract_test.required_body %}
+    {% if contract_test.is_binary_request %}
+    kwargs[:body] = "binary_payload".b
+    {% elif contract_test.request_mock_json %}
+    kwargs[:body] = JSON.parse({{ contract_test.request_mock_json | rb_string }})
+    {% else %}
+    kwargs[:body] = { "key" => "value" }
+    {% endif %}
+    {% endif %}
+
+    result = client.{{ tag.property_name | rb_ident }}.{{ contract_test.method_name | rb_ident }}(**kwargs)
+    result = result.first if result.is_a?(Enumerator)
+
+    {% if contract_test.is_binary_response %}
+    assert_equal expected_body, result
+    {% else %}
+    refute_nil result
+    {% endif %}
+    assert_equal 1, adapter.requests.length
+    assert_equal {{ contract_test.method | upper | rb_string }}, adapter.requests.first[:method]
+    assert_includes adapter.requests.first[:url], {{ contract_test.path | path_prefix | rb_string }}
+  end
+  {% endif %}
+  {% endfor %}
+end

@@ -40,6 +40,7 @@ make versions
 | TypeScript | [xdk-typescript](https://github.com/xdevplatform/xdk-typescript) | [npm](https://www.npmjs.com/package/@xdevplatform/xdk) |
 | Java | [xdk-java](https://github.com/xdevplatform/xdk-java) | Maven Central (`com.x:xdk`) |
 | C# | [xdk-csharp](https://github.com/xdevplatform/xdk-csharp) | NuGet (`XDevPlatform.Xdk`) |
+| Ruby | [xdk-ruby](https://github.com/xdevplatform/xdk-ruby) | RubyGems (`xdk`) |
 
 ## Required Secrets
 

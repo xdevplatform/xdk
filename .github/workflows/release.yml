@@ -22,6 +22,7 @@ on:
           - typescript
           - java
           - csharp
+          - ruby
           - all
       bump:
         description: 'Version bump type'
@@ -63,10 +64,12 @@ jobs:
       typescript_version: ${{ steps.versions.outputs.typescript }}
       java_version: ${{ steps.versions.outputs.java }}
       csharp_version: ${{ steps.versions.outputs.csharp }}
+      ruby_version: ${{ steps.versions.outputs.ruby }}
       release_python: ${{ steps.matrix.outputs.python }}
       release_typescript: ${{ steps.matrix.outputs.typescript }}
       release_java: ${{ steps.matrix.outputs.java }}
       release_csharp: ${{ steps.matrix.outputs.csharp }}
+      release_ruby: ${{ steps.matrix.outputs.ruby }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -100,6 +103,7 @@ jobs:
           echo "typescript=$(grep '^typescript = ' xdk-config.toml | sed 's/.*= "\(.*\)"/\1/')" >> $GITHUB_OUTPUT
           echo "java=$(grep '^java = ' xdk-config.toml | sed 's/.*= "\(.*\)"/\1/')" >> $GITHUB_OUTPUT
           echo "csharp=$(grep '^csharp = ' xdk-config.toml | sed 's/.*= "\(.*\)"/\1/')" >> $GITHUB_OUTPUT
+          echo "ruby=$(grep '^ruby = ' xdk-config.toml | sed 's/.*= "\(.*\)"/\1/')" >> $GITHUB_OUTPUT
 
       - name: Upload bumped config for downstream jobs
         uses: actions/upload-artifact@v4
@@ -116,7 +120,7 @@ jobs:
       - name: Determine which SDKs to release
         id: matrix
         run: |
-          for target in python typescript java csharp; do
+          for target in python typescript java csharp ruby; do
             if [ "${{ inputs.sdk }}" = "all" ] || [ "${{ inputs.sdk }}" = "$target" ]; then
               echo "$target=true" >> $GITHUB_OUTPUT
             else
@@ -144,6 +148,8 @@ jobs:
             git commit -m "chore: bump Java SDK to v${{ steps.versions.outputs.java }}"
           elif [ "${{ inputs.sdk }}" = "csharp" ]; then
             git commit -m "chore: bump C# SDK to v${{ steps.versions.outputs.csharp }}"
+          elif [ "${{ inputs.sdk }}" = "ruby" ]; then
+            git commit -m "chore: bump Ruby SDK to v${{ steps.versions.outputs.ruby }}"
           fi
 
           git push
@@ -448,18 +454,89 @@ jobs:
           GIT_SSH_COMMAND="ssh -i ~/.ssh/deploy_key" git push
 
   # ============================================
+  # Release Ruby SDK
+  # ============================================
+  release-ruby:
+    name: Release Ruby SDK
+    needs: prepare
+    if: needs.prepare.outputs.release_ruby == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.dry_run && github.ref || 'main' }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: xdk-config
+          path: .
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: openapi-snapshot
+          path: specs
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Generate Ruby SDK
+        run: cargo run -- ruby --spec specs/openapi.json
+
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+          working-directory: xdk/ruby
+
+      - name: Run tests and verify gem build
+        working-directory: xdk/ruby
+        run: |
+          bundle exec rake test
+          gem build xdk.gemspec
+          rm -f xdk-*.gem Gemfile.lock
+
+      - name: Push to SDK repository
+        if: ${{ !inputs.dry_run }}
+        env:
+          SSH_DEPLOY_KEY: ${{ secrets.SDK_DEPLOY_KEY_RUBY }}
+        run: |
+          if [ -z "$SSH_DEPLOY_KEY" ]; then
+            echo "SDK_DEPLOY_KEY_RUBY is not configured yet; skipping push to xdk-ruby."
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          echo "$SSH_DEPLOY_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan github.com >> ~/.ssh/known_hosts
+
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/deploy_key" git clone git@github.com:xdevplatform/xdk-ruby.git /tmp/sdk-repo
+          rsync -a --delete --exclude='.git' --exclude='.github' --exclude='LICENSE' xdk/ruby/ /tmp/sdk-repo/
+
+          cd /tmp/sdk-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: update SDK to v${{ needs.prepare.outputs.ruby_version }}" || echo "No changes"
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/deploy_key" git push
+
+  # ============================================
   # Trigger Mintlify Docs & Overlay Sync
   # ============================================
   sync-docs:
     name: Sync Mintlify Docs
-    needs: [prepare, release-python, release-typescript, release-java, release-csharp]
+    needs: [prepare, release-python, release-typescript, release-java, release-csharp, release-ruby]
     if: >-
       always() &&
       needs.prepare.result == 'success' &&
       (needs.release-python.result == 'success' || needs.release-python.result == 'skipped') &&
       (needs.release-typescript.result == 'success' || needs.release-typescript.result == 'skipped') &&
       (needs.release-java.result == 'success' || needs.release-java.result == 'skipped') &&
-      (needs.release-csharp.result == 'success' || needs.release-csharp.result == 'skipped')
+      (needs.release-csharp.result == 'success' || needs.release-csharp.result == 'skipped') &&
+      (needs.release-ruby.result == 'success' || needs.release-ruby.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -1,0 +1,180 @@
+# frozen_string_literal: true
+
+require "net/http"
+require "openssl"
+require "securerandom"
+require "uri"
+
+module Xdk
+  OAuth1RequestToken = Struct.new(:oauth_token, :oauth_token_secret, keyword_init: true)
+  OAuth1AccessToken = Struct.new(:access_token, :access_token_secret, keyword_init: true)
+
+  # OAuth 1.0a (HMAC-SHA1) authentication handler for the X API.
+  class OAuth1
+    attr_reader :api_key, :api_secret, :callback, :base_url
+    attr_accessor :request_token, :access_token
+
+    def initialize(
+      api_key:,
+      api_secret:,
+      callback: "oob",
+      access_token: nil,
+      access_token_secret: nil,
+      base_url: "https://api.x.com"
+    )
+      @api_key = api_key
+      @api_secret = api_secret
+      @callback = callback
+      @base_url = base_url.chomp("/")
+      @request_token = nil
+      @access_token = if access_token && access_token_secret
+                        OAuth1AccessToken.new(
+                          access_token: access_token,
+                          access_token_secret: access_token_secret
+                        )
+                      end
+    end
+
+    def get_authorization_url(login_with_x: false)
+      unless @request_token
+        raise AuthenticationError, "Request token not obtained. Call get_request_token first."
+      end
+
+      base = login_with_x ? "https://x.com/i/oauth/authenticate" : "https://x.com/oauth/authorize"
+      "#{base}?#{URI.encode_www_form('oauth_token' => @request_token.oauth_token)}"
+    end
+
+    def get_request_token
+      url = "#{@base_url}/oauth/request_token"
+      params = { "oauth_callback" => @callback }
+      @request_token = nil
+      @access_token = nil
+
+      full_url = "#{url}?#{URI.encode_www_form(params)}"
+      header = build_oauth_header(method: "POST", url: full_url, extra_oauth: { "oauth_callback" => @callback })
+      res = post_oauth(full_url, header)
+      parsed = URI.decode_www_form(res.body.to_s).to_h
+
+      token = parsed["oauth_token"]
+      secret = parsed["oauth_token_secret"]
+      raise AuthenticationError, "Invalid response from request token endpoint" unless token && secret
+
+      @request_token = OAuth1RequestToken.new(oauth_token: token, oauth_token_secret: secret)
+    end
+
+    def get_access_token(verifier)
+      unless @request_token
+        raise AuthenticationError, "Request token not obtained. Call get_request_token first."
+      end
+
+      url = "#{@base_url}/oauth/access_token"
+      params = {
+        "oauth_token" => @request_token.oauth_token,
+        "oauth_verifier" => verifier.to_s
+      }
+      full_url = "#{url}?#{URI.encode_www_form(params)}"
+      header = build_oauth_header(
+        method: "POST",
+        url: full_url,
+        token: @request_token.oauth_token,
+        token_secret: @request_token.oauth_token_secret,
+        extra_oauth: { "oauth_verifier" => verifier.to_s }
+      )
+      res = post_oauth(full_url, header)
+      parsed = URI.decode_www_form(res.body.to_s).to_h
+
+      token = parsed["oauth_token"]
+      secret = parsed["oauth_token_secret"]
+      raise AuthenticationError, "Invalid response from access token endpoint" unless token && secret
+
+      @access_token = OAuth1AccessToken.new(access_token: token, access_token_secret: secret)
+    end
+
+    # Build an RFC 5849 OAuth 1.0a Authorization header for an API request.
+    def build_request_header(method:, url:, body: "", timestamp: nil, nonce: nil)
+      build_oauth_header(
+        method: method,
+        url: url,
+        token: @access_token&.access_token,
+        token_secret: @access_token&.access_token_secret,
+        timestamp: timestamp,
+        nonce: nonce
+      )
+    end
+
+    # RFC 3986 percent encoding required by RFC 5849 section 3.6.
+    def self.percent_encode(value)
+      value.to_s.encode(Encoding::UTF_8).bytes.map do |b|
+        ch = b.chr
+        if (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) ||
+           (b >= 0x30 && b <= 0x39) || ch == "-" || ch == "." || ch == "_" || ch == "~"
+          ch
+        else
+          format("%%%02X", b)
+        end
+      end.join
+    end
+
+    private
+
+    def build_oauth_header(method:, url:, token: nil, token_secret: nil, extra_oauth: {}, timestamp: nil, nonce: nil)
+      uri = URI.parse(url)
+      base_url = "#{uri.scheme.downcase}://#{uri.host.downcase}"
+      default_port = uri.scheme.downcase == "https" ? 443 : 80
+      base_url = "#{base_url}:#{uri.port}" if uri.port && uri.port != default_port
+      base_url = "#{base_url}#{uri.path.nil? || uri.path.empty? ? '/' : uri.path}"
+
+      oauth_params = {
+        "oauth_consumer_key" => @api_key,
+        "oauth_nonce" => (nonce || SecureRandom.hex(16)).to_s,
+        "oauth_signature_method" => "HMAC-SHA1",
+        "oauth_timestamp" => (timestamp || Time.now.to_i).to_s,
+        "oauth_version" => "1.0"
+      }
+      oauth_params["oauth_token"] = token if token && !token.empty?
+      extra_oauth.each { |k, v| oauth_params[k] = v }
+
+      all_params = []
+      if uri.query && !uri.query.empty?
+        URI.decode_www_form(uri.query).each do |k, v|
+          all_params << [self.class.percent_encode(k), self.class.percent_encode(v)]
+        end
+      end
+      oauth_params.each do |k, v|
+        all_params << [self.class.percent_encode(k), self.class.percent_encode(v)]
+      end
+      all_params.sort!
+
+      param_string = all_params.map { |k, v| "#{k}=#{v}" }.join("&")
+      signature_base = [
+        method.to_s.upcase,
+        self.class.percent_encode(base_url),
+        self.class.percent_encode(param_string)
+      ].join("&")
+
+      signing_key = "#{self.class.percent_encode(@api_secret)}&#{self.class.percent_encode(token_secret.to_s)}"
+      digest = OpenSSL::HMAC.digest("SHA1", signing_key, signature_base)
+      oauth_params["oauth_signature"] = [digest].pack("m0")
+
+      header_parts = oauth_params.keys.sort.map do |k|
+        "#{self.class.percent_encode(k)}=\"#{self.class.percent_encode(oauth_params[k])}\""
+      end
+      "OAuth #{header_parts.join(', ')}"
+    end
+
+    def post_oauth(url, auth_header)
+      uri = URI.parse(url)
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = uri.scheme == "https"
+      req = Net::HTTP::Post.new(uri.request_uri)
+      req["Authorization"] = auth_header
+      req["User-Agent"] = Xdk::USER_AGENT
+      res = http.request(req)
+      unless res.code.to_i.between?(200, 299)
+        raise ApiError.new(status: res.code.to_i, body: res.body.to_s, headers: res.to_hash)
+      end
+
+      res
+    end
+  end
+end
