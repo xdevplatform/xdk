@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 HTTP_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
-SDKS = ("python", "typescript", "java", "csharp")
+SDKS = ("python", "typescript", "java", "csharp", "ruby")
 
 # Keys that carry documentation/presentation metadata without changing SDK code.
 DOC_ONLY_KEYS = frozenset(

@@ -139,7 +139,7 @@ jobs:
           fi
 
           if [ "${{ inputs.sdk }}" = "all" ]; then
-            git commit -m "chore: bump SDK versions - Python v${{ steps.versions.outputs.python }}, TypeScript v${{ steps.versions.outputs.typescript }}, Java v${{ steps.versions.outputs.java }}, C# v${{ steps.versions.outputs.csharp }}"
+            git commit -m "chore: bump SDK versions - Python v${{ steps.versions.outputs.python }}, TypeScript v${{ steps.versions.outputs.typescript }}, Java v${{ steps.versions.outputs.java }}, C# v${{ steps.versions.outputs.csharp }}, Ruby v${{ steps.versions.outputs.ruby }}"
           elif [ "${{ inputs.sdk }}" = "python" ]; then
             git commit -m "chore: bump Python SDK to v${{ steps.versions.outputs.python }}"
           elif [ "${{ inputs.sdk }}" = "typescript" ]; then
@@ -577,4 +577,5 @@ jobs:
             -f "client_payload[typescript]=${{ needs.prepare.outputs.typescript_version }}" \
             -f "client_payload[java]=${{ needs.prepare.outputs.java_version }}" \
             -f "client_payload[csharp]=${{ needs.prepare.outputs.csharp_version }}" \
+            -f "client_payload[ruby]=${{ needs.prepare.outputs.ruby_version }}" \
             || echo "::notice::Could not dispatch xdevplatform/docs (token may only scope xdk); scheduled update-docs workflow will sync automatically."

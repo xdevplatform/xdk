@@ -34,14 +34,16 @@ pub enum SdkDocLang {
     TypeScript,
     Java,
     CSharp,
+    Ruby,
 }
 
 impl SdkDocLang {
-    pub const ALL: [SdkDocLang; 4] = [
+    pub const ALL: [SdkDocLang; 5] = [
         SdkDocLang::Python,
         SdkDocLang::TypeScript,
         SdkDocLang::Java,
         SdkDocLang::CSharp,
+        SdkDocLang::Ruby,
     ];
 
     pub fn slug(self) -> &'static str {
@@ -50,6 +52,7 @@ impl SdkDocLang {
             Self::TypeScript => "typescript",
             Self::Java => "java",
             Self::CSharp => "csharp",
+            Self::Ruby => "ruby",
         }
     }
 
@@ -59,6 +62,7 @@ impl SdkDocLang {
             Self::TypeScript => "TypeScript",
             Self::Java => "Java",
             Self::CSharp => "C#",
+            Self::Ruby => "Ruby",
         }
     }
 
@@ -68,6 +72,7 @@ impl SdkDocLang {
             Self::TypeScript => "typescript",
             Self::Java => "java",
             Self::CSharp => "csharp",
+            Self::Ruby => "ruby",
         }
     }
 
@@ -77,6 +82,7 @@ impl SdkDocLang {
             Self::TypeScript => "TypeScript (XDK)",
             Self::Java => "Java (XDK)",
             Self::CSharp => "C# (XDK)",
+            Self::Ruby => "Ruby (XDK)",
         }
     }
 
@@ -86,6 +92,7 @@ impl SdkDocLang {
             Self::TypeScript => "@xdevplatform/xdk",
             Self::Java => "com.x:xdk",
             Self::CSharp => "XDevPlatform.Xdk",
+            Self::Ruby => "xdk",
         }
     }
 
@@ -99,6 +106,7 @@ impl SdkDocLang {
             Self::TypeScript => "npm install @xdevplatform/xdk".to_string(),
             Self::Java => format!("implementation(\"com.x:xdk:{version}\")"),
             Self::CSharp => "dotnet add package XDevPlatform.Xdk".to_string(),
+            Self::Ruby => "gem install xdk".to_string(),
         }
     }
 
@@ -108,6 +116,7 @@ impl SdkDocLang {
             Self::TypeScript => "Node.js 18+ (ESM & CommonJS)",
             Self::Java => "Java 8+",
             Self::CSharp => ".NET 8.0+",
+            Self::Ruby => "Ruby 3.0+",
         }
     }
 
@@ -117,6 +126,7 @@ impl SdkDocLang {
             Self::TypeScript => "npm",
             Self::Java => "Maven Central",
             Self::CSharp => "NuGet",
+            Self::Ruby => "RubyGems",
         }
     }
 
@@ -126,6 +136,7 @@ impl SdkDocLang {
             Self::TypeScript => "https://www.npmjs.com/package/@xdevplatform/xdk",
             Self::Java => "https://central.sonatype.com/artifact/com.x/xdk",
             Self::CSharp => "https://www.nuget.org/packages/XDevPlatform.Xdk",
+            Self::Ruby => "https://rubygems.org/gems/xdk",
         }
     }
 
@@ -135,6 +146,7 @@ impl SdkDocLang {
             Self::TypeScript => "https://github.com/xdevplatform/xdk-typescript",
             Self::Java => "https://github.com/xdevplatform/xdk-java",
             Self::CSharp => "https://github.com/xdevplatform/xdk-csharp",
+            Self::Ruby => "https://github.com/xdevplatform/xdk-ruby",
         }
     }
 
@@ -144,6 +156,7 @@ impl SdkDocLang {
             Self::TypeScript => "js",
             Self::Java => "java",
             Self::CSharp => "code",
+            Self::Ruby => "gem",
         }
     }
 }
@@ -503,6 +516,11 @@ fn build_code_samples_overlay(tags: &[TagDocModel], config: &XdkConfig) -> Json 
                     source: render_csharp_snippet(tag, op),
                 },
                 CodeSampleEntry {
+                    lang: "ruby".to_string(),
+                    label: SdkDocLang::Ruby.overlay_label().to_string(),
+                    source: render_ruby_snippet(tag, op),
+                },
+                CodeSampleEntry {
                     lang: "bash".to_string(),
                     label: "xurl".to_string(),
                     source: render_xurl_snippet(op),
@@ -522,12 +540,13 @@ fn build_code_samples_overlay(tags: &[TagDocModel], config: &XdkConfig) -> Json 
     let ts_v = config.get_version("typescript").unwrap_or("0.1.0");
     let java_v = config.get_version("java").unwrap_or("0.1.0");
     let cs_v = config.get_version("csharp").unwrap_or("0.1.0");
+    let rb_v = config.get_version("ruby").unwrap_or("0.1.0");
 
     json!({
         "overlay": "1.1.0",
         "info": {
             "title": "X API Official XDK & xurl Code Samples",
-            "version": format!("py-{py_v}_ts-{ts_v}_java-{java_v}_cs-{cs_v}")
+            "version": format!("py-{py_v}_ts-{ts_v}_java-{java_v}_cs-{cs_v}_rb-{rb_v}")
         },
         "extends": "../openapi.json",
         "actions": actions
@@ -540,7 +559,70 @@ fn render_snippet_for_lang(lang: SdkDocLang, tag: &TagDocModel, op: &OperationDo
         SdkDocLang::TypeScript => render_typescript_snippet(tag, op),
         SdkDocLang::Java => render_java_snippet(tag, op),
         SdkDocLang::CSharp => render_csharp_snippet(tag, op),
+        SdkDocLang::Ruby => render_ruby_snippet(tag, op),
     }
+}
+
+fn render_ruby_snippet(tag: &TagDocModel, op: &OperationDocModel) -> String {
+    let mut lines = vec!["require \"xdk\"".to_string(), String::new()];
+
+    match op.auth_kind {
+        AuthKind::None => lines.push("client = Xdk::Client.new".to_string()),
+        AuthKind::Bearer => lines.push(
+            "client = Xdk::Client.new(bearer_token: ENV.fetch(\"X_BEARER_TOKEN\"))".to_string(),
+        ),
+        AuthKind::AccessToken => lines.push(
+            "client = Xdk::Client.new(access_token: ENV.fetch(\"X_ACCESS_TOKEN\"))".to_string(),
+        ),
+    }
+    lines.push(String::new());
+
+    let include_body = op.body_required || (op.info.method != "get" && op.body_schema.is_some());
+    let mut call_args = Vec::new();
+    for p in &op.params_snake {
+        if p.location == "path" || p.required {
+            let val = realistic_param_json(&p.original_name, &op.info.path, p.schema.as_ref());
+            call_args.push(format!(
+                "{}: {}",
+                rb_param_ident(&p.variable_name),
+                json_to_ruby(&val)
+            ));
+        }
+    }
+    if include_body {
+        if op.body_is_binary {
+            call_args.push("body: \"...\".b".to_string());
+        } else if let Some(schema) = &op.body_schema {
+            let body_val = realistic_body_json(schema, 0);
+            call_args.push(format!("body: {}", json_to_ruby(&body_val)));
+        }
+    }
+
+    let args_str = format_call_args(&call_args, 2);
+    let method_name = rb_param_ident(&op.py_method);
+    let call_expr = if args_str.is_empty() {
+        format!("client.{}.{method_name}", rb_param_ident(&tag.snake_name))
+    } else {
+        format!(
+            "client.{}.{method_name}({args_str})",
+            rb_param_ident(&tag.snake_name)
+        )
+    };
+
+    if op.info.is_streaming {
+        lines.push(format!("{call_expr} do |event|"));
+        lines.push("  puts event".to_string());
+        lines.push("end".to_string());
+    } else if op.is_paginated {
+        lines.push(format!("{call_expr}.each do |page|"));
+        lines.push("  puts page[\"data\"]".to_string());
+        lines.push("end".to_string());
+    } else {
+        lines.push(format!("response = {call_expr}"));
+        lines.push("puts response".to_string());
+    }
+
+    lines.join("\n")
 }
 
 fn render_python_snippet(tag: &TagDocModel, op: &OperationDocModel) -> String {
@@ -927,6 +1009,7 @@ fn render_language_reference_overview(
     let slug = lang.slug();
     let main_client_name = match lang {
         SdkDocLang::Python | SdkDocLang::TypeScript => "Client",
+        SdkDocLang::Ruby => "Xdk::Client",
         SdkDocLang::Java | SdkDocLang::CSharp => "XClient",
     };
 
@@ -1002,6 +1085,15 @@ fn render_language_reference_overview(
             out.push_str("<ResponseField name=\"OAuth2\" type=\"OAuth2Pkce?\">\n  `OAuth2Pkce` instance supporting PKCE code exchange and token refresh.\n</ResponseField>\n");
             out.push_str("<ResponseField name=\"OAuth1\" type=\"OAuth1?\">\n  `OAuth1` instance for OAuth 1.0a HMAC-SHA1 signing.\n</ResponseField>\n");
             out.push_str("<ResponseField name=\"BaseUrl\" type=\"string\" default=\"https://api.x.com\">\n  Base URL for X API requests (`XClient` implements `IDisposable`).\n</ResponseField>\n\n");
+        }
+        SdkDocLang::Ruby => {
+            out.push_str("```ruby\nrequire \"xdk\"\n\nclient = Xdk::Client.new(bearer_token: ENV.fetch(\"X_BEARER_TOKEN\"))\n```\n\n");
+            out.push_str("<ResponseField name=\"bearer_token\" type=\"String, nil\">\n  App-only OAuth 2.0 Bearer Token for public read and search endpoints.\n</ResponseField>\n");
+            out.push_str("<ResponseField name=\"access_token\" type=\"String, nil\">\n  OAuth 2.0 user-context access token for endpoints acting on behalf of a user.\n</ResponseField>\n");
+            out.push_str("<ResponseField name=\"auth\" type=\"Xdk::OAuth1, nil\">\n  Configured `Xdk::OAuth1` instance for OAuth 1.0a HMAC-SHA1 user-context signing.\n</ResponseField>\n");
+            out.push_str("<ResponseField name=\"base_url\" type=\"String\" default=\"https://api.x.com\">\n  Base URL for X API requests.\n</ResponseField>\n");
+            out.push_str("<ResponseField name=\"timeout\" type=\"Numeric, nil\">\n  Per-request HTTP timeout in seconds.\n</ResponseField>\n");
+            out.push_str("<ResponseField name=\"max_retries\" type=\"Integer\" default=\"0\">\n  Maximum retry attempts for transient 429 or 5xx failures.\n</ResponseField>\n\n");
         }
     }
 
@@ -1148,7 +1240,7 @@ fn render_operation_parameters(
     op: &OperationDocModel,
 ) {
     let params = match lang {
-        SdkDocLang::Python => &op.params_snake,
+        SdkDocLang::Python | SdkDocLang::Ruby => &op.params_snake,
         SdkDocLang::TypeScript | SdkDocLang::Java | SdkDocLang::CSharp => &op.params_camel,
     };
 
@@ -1207,7 +1299,9 @@ fn render_operation_parameters(
 
     if !optional_rows.is_empty() {
         let options_title = match lang {
-            SdkDocLang::Python => format!("Optional keyword arguments ({})", optional_rows.len()),
+            SdkDocLang::Python | SdkDocLang::Ruby => {
+                format!("Optional keyword arguments ({})", optional_rows.len())
+            }
             SdkDocLang::TypeScript => format!(
                 "Optional parameters ({}Options — {})",
                 op.class_name,
@@ -1903,6 +1997,7 @@ fn jsx_attr(s: &str) -> String {
 fn tag_accessor(lang: SdkDocLang, tag: &TagDocModel) -> String {
     match lang {
         SdkDocLang::Python => format!("client.{}", tag.snake_name),
+        SdkDocLang::Ruby => format!("client.{}", rb_param_ident(&tag.snake_name)),
         SdkDocLang::TypeScript => format!("client.{}", tag.camel_name),
         SdkDocLang::Java => format!("client.{}()", tag.camel_name),
         SdkDocLang::CSharp => format!("client.{}", tag.pascal_name),
@@ -1911,7 +2006,7 @@ fn tag_accessor(lang: SdkDocLang, tag: &TagDocModel) -> String {
 
 fn method_name_for_lang(lang: SdkDocLang, op: &OperationDocModel) -> &str {
     match lang {
-        SdkDocLang::Python => &op.py_method,
+        SdkDocLang::Python | SdkDocLang::Ruby => &op.py_method,
         SdkDocLang::TypeScript => &op.ts_method,
         SdkDocLang::Java => &op.java_method,
         SdkDocLang::CSharp => &op.csharp_method,
@@ -1934,6 +2029,7 @@ fn param_display_name(
 ) -> String {
     match (lang, is_required) {
         (SdkDocLang::Python, _) => py_param_ident(&p.variable_name),
+        (SdkDocLang::Ruby, _) => rb_param_ident(&p.variable_name),
         (SdkDocLang::TypeScript, true) => p.variable_name.clone(),
         (SdkDocLang::TypeScript, false) => format!("options.{}", p.variable_name),
         (SdkDocLang::Java, true) => java_field_ident(&p.variable_name),
@@ -1957,7 +2053,7 @@ fn param_type_for_lang(
         return match lang {
             SdkDocLang::Python => "Any".to_string(),
             SdkDocLang::TypeScript => "unknown".to_string(),
-            SdkDocLang::Java => "Object".to_string(),
+            SdkDocLang::Java | SdkDocLang::Ruby => "Object".to_string(),
             SdkDocLang::CSharp => "object".to_string(),
         };
     };
@@ -1969,6 +2065,7 @@ fn param_type_for_lang(
         SdkDocLang::TypeScript => ts_type_of(&json_schema, "Schemas."),
         SdkDocLang::Java => java_type_of(&json_schema, "Schemas."),
         SdkDocLang::CSharp => csharp_type_of(&json_schema, "", false),
+        SdkDocLang::Ruby => ruby_type_of(&json_schema),
     }
 }
 
@@ -1979,6 +2076,7 @@ fn body_type_for_lang(lang: SdkDocLang, op: &OperationDocModel) -> String {
             SdkDocLang::TypeScript => "Uint8Array | ArrayBuffer".to_string(),
             SdkDocLang::Java => "byte[]".to_string(),
             SdkDocLang::CSharp => "byte[]".to_string(),
+            SdkDocLang::Ruby => "String (binary)".to_string(),
         };
     }
     match (lang, &op.body_schema) {
@@ -1992,6 +2090,7 @@ fn body_type_for_lang(lang: SdkDocLang, op: &OperationDocModel) -> String {
         (SdkDocLang::TypeScript, Some(s)) => ts_type_of(s, "Schemas."),
         (SdkDocLang::Java, Some(s)) => java_type_of(s, "Schemas."),
         (SdkDocLang::CSharp, Some(s)) => csharp_type_of(s, "", false),
+        (SdkDocLang::Ruby, _) => "Hash".to_string(),
         _ => "object".to_string(),
     }
 }
@@ -2010,6 +2109,18 @@ fn return_type_for_lang(lang: SdkDocLang, op: &OperationDocModel) -> String {
                 format!("Generator[{inner}, None, None]")
             } else if op.is_paginated {
                 format!("Iterator[{inner}]")
+            } else {
+                inner
+            }
+        }
+        SdkDocLang::Ruby => {
+            let inner = if op.response_is_binary {
+                "String (binary)".to_string()
+            } else {
+                "Hash".to_string()
+            };
+            if op.info.is_streaming || op.is_paginated {
+                format!("Enumerator<{inner}>")
             } else {
                 inner
             }
@@ -2062,6 +2173,118 @@ fn py_param_ident(name: &str) -> String {
         "param".to_string()
     } else {
         ident
+    }
+}
+
+fn rb_param_ident(name: &str) -> String {
+    const RUBY_KEYWORDS: &[&str] = &[
+        "__ENCODING__",
+        "__LINE__",
+        "__FILE__",
+        "BEGIN",
+        "END",
+        "alias",
+        "and",
+        "begin",
+        "break",
+        "case",
+        "class",
+        "def",
+        "defined?",
+        "do",
+        "else",
+        "elsif",
+        "end",
+        "ensure",
+        "false",
+        "for",
+        "if",
+        "in",
+        "module",
+        "next",
+        "nil",
+        "not",
+        "or",
+        "redo",
+        "rescue",
+        "retry",
+        "return",
+        "self",
+        "super",
+        "then",
+        "true",
+        "undef",
+        "unless",
+        "until",
+        "when",
+        "while",
+        "yield",
+    ];
+    let mut cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        return "_param".to_string();
+    }
+    if cleaned.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        cleaned.insert(0, '_');
+    }
+    if RUBY_KEYWORDS.contains(&cleaned.as_str()) {
+        cleaned.push('_');
+    }
+    cleaned
+}
+
+fn ruby_type_of(schema: &Json) -> String {
+    match schema.get("type").and_then(|t| t.as_str()) {
+        Some("string") => "String".to_string(),
+        Some("integer") => "Integer".to_string(),
+        Some("number") => "Float".to_string(),
+        Some("boolean") => "Boolean".to_string(),
+        Some("array") => {
+            if let Some(items) = schema.get("items") {
+                format!("Array<{}>", ruby_type_of(items))
+            } else {
+                "Array".to_string()
+            }
+        }
+        Some("object") => "Hash".to_string(),
+        _ => "Object".to_string(),
+    }
+}
+
+fn json_to_ruby(v: &Json) -> String {
+    match v {
+        Json::Null => "nil".to_string(),
+        Json::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        Json::Number(n) => n.to_string(),
+        Json::String(s) => serde_json::to_string(s)
+            .unwrap_or_else(|_| "\"\"".to_string())
+            .replace('#', "\\#"),
+        Json::Array(arr) => {
+            let items: Vec<String> = arr.iter().map(json_to_ruby).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Json::Object(map) => {
+            let pairs: Vec<String> = map
+                .iter()
+                .map(|(k, val)| {
+                    format!(
+                        "{} => {}",
+                        json_to_ruby(&Json::String(k.clone())),
+                        json_to_ruby(val)
+                    )
+                })
+                .collect();
+            format!("{{ {} }}", pairs.join(", "))
+        }
     }
 }
 
@@ -2612,7 +2835,7 @@ csharp = "0.1.2"
         let samples = overlay["actions"][0]["update"]["x-codeSamples"]
             .as_array()
             .unwrap();
-        assert_eq!(samples.len(), 5);
+        assert_eq!(samples.len(), 6);
         assert!(
             samples[0]["source"]
                 .as_str()
@@ -2635,10 +2858,16 @@ csharp = "0.1.2"
             samples[4]["source"]
                 .as_str()
                 .unwrap()
+                .contains("Xdk::Client.new(access_token:")
+        );
+        assert!(
+            samples[5]["source"]
+                .as_str()
+                .unwrap()
                 .contains("xurl -X POST /2/tweets")
         );
 
-        for lang in ["python", "typescript", "java", "csharp"] {
+        for lang in ["python", "typescript", "java", "csharp", "ruby"] {
             let client_mdx = fs::read_to_string(
                 tmp.path()
                     .join("xdks")

@@ -71,11 +71,13 @@ jobs:
       typescript_bump: ${{ steps.classify.outputs.typescript_bump }}
       java_bump: ${{ inputs.include_java == true && steps.classify.outputs.java_bump || 'skipped' }}
       csharp_bump: ${{ steps.classify.outputs.csharp_bump }}
+      ruby_bump: ${{ steps.classify.outputs.ruby_bump }}
       include_java: ${{ inputs.include_java == true && 'true' || 'false' }}
       python_version: ${{ steps.versions.outputs.python }}
       typescript_version: ${{ steps.versions.outputs.typescript }}
       java_version: ${{ steps.versions.outputs.java }}
       csharp_version: ${{ steps.versions.outputs.csharp }}
+      ruby_version: ${{ steps.versions.outputs.ruby }}
     steps:
       - uses: actions/checkout@v4
 
@@ -124,11 +126,15 @@ jobs:
           if [ "${{ steps.classify.outputs.csharp_bump }}" != "none" ]; then
             ./scripts/version.sh csharp "${{ steps.classify.outputs.csharp_bump }}"
           fi
+          if [ "${{ steps.classify.outputs.ruby_bump }}" != "none" ]; then
+            ./scripts/version.sh ruby "${{ steps.classify.outputs.ruby_bump }}"
+          fi
 
           echo "python=$(grep '^python = ' xdk-config.toml | sed 's/.*= "\(.*\)"/\1/')" >> "$GITHUB_OUTPUT"
           echo "typescript=$(grep '^typescript = ' xdk-config.toml | sed 's/.*= "\(.*\)"/\1/')" >> "$GITHUB_OUTPUT"
           echo "java=$(grep '^java = ' xdk-config.toml | sed 's/.*= "\(.*\)"/\1/')" >> "$GITHUB_OUTPUT"
           echo "csharp=$(grep '^csharp = ' xdk-config.toml | sed 's/.*= "\(.*\)"/\1/')" >> "$GITHUB_OUTPUT"
+          echo "ruby=$(grep '^ruby = ' xdk-config.toml | sed 's/.*= "\(.*\)"/\1/')" >> "$GITHUB_OUTPUT"
 
       - name: Upload pinned OpenAPI snapshot
         if: steps.classify.outputs.should_release == 'true'
@@ -358,6 +364,54 @@ jobs:
           path: xdk/csharp
           include-hidden-files: true
 
+  build-ruby:
+    name: Build & Test Ruby SDK
+    needs: detect
+    if: needs.detect.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: openapi-snapshot
+          path: specs
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: xdk-config
+          path: .
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Generate Ruby SDK from pinned snapshot
+        run: cargo run -- ruby --spec specs/openapi.json
+
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: true
+          working-directory: xdk/ruby
+
+      - name: Test and verify gem build
+        working-directory: xdk/ruby
+        run: |
+          bundle exec rake test
+          gem build xdk.gemspec
+          rm -f xdk-*.gem Gemfile.lock
+
+      - name: Upload tested Ruby SDK
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-ruby
+          path: xdk/ruby
+          include-hidden-files: true
+
   verify-docs:
     name: Verify Mintlify Docs & Overlay Generation
     needs: detect
@@ -399,6 +453,7 @@ jobs:
       - build-typescript
       - build-java
       - build-csharp
+      - build-ruby
       - verify-docs
     if: needs.detect.outputs.should_release == 'true' && inputs.dry_run != true
     runs-on: ubuntu-latest
@@ -409,6 +464,7 @@ jobs:
       TYPESCRIPT_VERSION: ${{ needs.detect.outputs.typescript_version }}
       JAVA_VERSION: ${{ needs.detect.outputs.java_version }}
       CSHARP_VERSION: ${{ needs.detect.outputs.csharp_version }}
+      RUBY_VERSION: ${{ needs.detect.outputs.ruby_version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -421,10 +477,11 @@ jobs:
           SDK_DEPLOY_KEY_TYPESCRIPT: ${{ secrets.SDK_DEPLOY_KEY_TYPESCRIPT }}
           SDK_DEPLOY_KEY_JAVA: ${{ secrets.SDK_DEPLOY_KEY_JAVA }}
           SDK_DEPLOY_KEY_CSHARP: ${{ secrets.SDK_DEPLOY_KEY_CSHARP }}
+          SDK_DEPLOY_KEY_RUBY: ${{ secrets.SDK_DEPLOY_KEY_RUBY }}
         run: |
           set -euo pipefail
           missing=0
-          required_vars=(SDK_DEPLOY_KEY_PYTHON SDK_DEPLOY_KEY_TYPESCRIPT SDK_DEPLOY_KEY_CSHARP)
+          required_vars=(SDK_DEPLOY_KEY_PYTHON SDK_DEPLOY_KEY_TYPESCRIPT SDK_DEPLOY_KEY_CSHARP SDK_DEPLOY_KEY_RUBY)
           if [ "$INCLUDE_JAVA" = "true" ]; then
             required_vars+=(SDK_DEPLOY_KEY_JAVA)
           fi
@@ -470,6 +527,11 @@ jobs:
         with:
           name: sdk-csharp
           path: /tmp/staged-sdks/csharp
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-ruby
+          path: /tmp/staged-sdks/ruby
 
       - name: Setup GitHub SSH known_hosts
         run: |
@@ -549,6 +611,24 @@ jobs:
             GIT_SSH_COMMAND="ssh -i ~/.ssh/deploy_key_csharp" git push
           fi
 
+      - name: Push Ruby SDK to xdevplatform/xdk-ruby
+        env:
+          SSH_DEPLOY_KEY: ${{ secrets.SDK_DEPLOY_KEY_RUBY }}
+        run: |
+          set -euo pipefail
+          echo "$SSH_DEPLOY_KEY" > ~/.ssh/deploy_key_ruby
+          chmod 600 ~/.ssh/deploy_key_ruby
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/deploy_key_ruby" git clone git@github.com:xdevplatform/xdk-ruby.git /tmp/repo-ruby
+          rsync -a --delete --exclude='.git' --exclude='.github' --exclude='LICENSE' /tmp/staged-sdks/ruby/ /tmp/repo-ruby/
+          cd /tmp/repo-ruby
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update SDK to v${RUBY_VERSION}" -m "$RELEASE_SUMMARY"
+            GIT_SSH_COMMAND="ssh -i ~/.ssh/deploy_key_ruby" git push
+          fi
+
       - name: Commit OpenAPI snapshot & version bumps to xdk main
         run: |
           set -euo pipefail
@@ -556,9 +636,9 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add specs/openapi.json xdk-config.toml
           if [ "$INCLUDE_JAVA" = "true" ]; then
-            COMMIT_TITLE="chore(release): auto-bump SDKs for OpenAPI spec update (Python v${PYTHON_VERSION}, TypeScript v${TYPESCRIPT_VERSION}, Java v${JAVA_VERSION}, C# v${CSHARP_VERSION})"
+            COMMIT_TITLE="chore(release): auto-bump SDKs for OpenAPI spec update (Python v${PYTHON_VERSION}, TypeScript v${TYPESCRIPT_VERSION}, Java v${JAVA_VERSION}, C# v${CSHARP_VERSION}, Ruby v${RUBY_VERSION})"
           else
-            COMMIT_TITLE="chore(release): auto-bump SDKs for OpenAPI spec update (Python v${PYTHON_VERSION}, TypeScript v${TYPESCRIPT_VERSION}, C# v${CSHARP_VERSION}; Java manual)"
+            COMMIT_TITLE="chore(release): auto-bump SDKs for OpenAPI spec update (Python v${PYTHON_VERSION}, TypeScript v${TYPESCRIPT_VERSION}, C# v${CSHARP_VERSION}, Ruby v${RUBY_VERSION}; Java manual)"
           fi
           git commit -m "$COMMIT_TITLE" -m "$RELEASE_SUMMARY"
           git pull --rebase origin main
@@ -578,6 +658,7 @@ jobs:
             -f "client_payload[typescript]=${TYPESCRIPT_VERSION}" \
             -f "client_payload[java]=${JAVA_VERSION}" \
             -f "client_payload[csharp]=${CSHARP_VERSION}" \
+            -f "client_payload[ruby]=${RUBY_VERSION}" \
             || echo "::notice::Could not dispatch xdevplatform/docs; scheduled update-docs workflow will sync automatically."
 
       - name: Publish Summary
@@ -591,6 +672,7 @@ jobs:
             echo "| TypeScript (\`@xdevplatform/xdk\`) | \`v${TYPESCRIPT_VERSION}\` | \`${{ needs.detect.outputs.typescript_bump }}\` |"
             echo "| Java (\`com.x:xdk\`) | \`v${JAVA_VERSION}\` | \`${{ needs.detect.outputs.java_bump }}\` |"
             echo "| C# (\`XDevPlatform.Xdk\`) | \`v${CSHARP_VERSION}\` | \`${{ needs.detect.outputs.csharp_bump }}\` |"
+            echo "| Ruby (\`xdk\`) | \`v${RUBY_VERSION}\` | \`${{ needs.detect.outputs.ruby_bump }}\` |"
             if [ "$INCLUDE_JAVA" != "true" ]; then
               echo ""
               echo "> Note: Java (\`com.x:xdk\`) was compiled and tested against the new spec, but publishing is kept manual via **Release SDK** to stay within Maven Central's free-tier monthly quota (7 releases / 80 MB across \`com.x\`)."
