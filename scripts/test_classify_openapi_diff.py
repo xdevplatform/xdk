@@ -210,10 +210,17 @@ class ClassifyOpenApiDiffTests(unittest.TestCase):
 
         bumps = cod.compute_sdk_bumps(
             res["change_level"],
-            {"python": "0.11.2", "typescript": "1.0.0", "java": "0.1.2", "csharp": "2.3.4"},
+            {
+                "python": "0.11.2",
+                "typescript": "1.0.0",
+                "java": "0.1.2",
+                "csharp": "2.3.4",
+                "ruby": "0.1.0",
+            },
         )
         self.assertEqual(bumps["python"], "minor")
         self.assertEqual(bumps["java"], "minor")
+        self.assertEqual(bumps["ruby"], "minor")
         self.assertEqual(bumps["typescript"], "major")
         self.assertEqual(bumps["csharp"], "major")
 
@@ -331,12 +338,13 @@ class ClassifyOpenApiDiffTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "xdk-config.toml"
             cfg.write_text(
-                '[versions]\npython = "0.11.2"\ntypescript = "0.7.2"\njava = "0.1.2"\ncsharp = "1.0.0"\n',
+                '[versions]\npython = "0.11.2"\ntypescript = "0.7.2"\njava = "0.1.2"\ncsharp = "1.0.0"\nruby = "0.1.0"\n',
                 encoding="utf-8",
             )
             versions = cod.read_sdk_versions(cfg)
             self.assertEqual(versions["python"], "0.11.2")
             self.assertEqual(versions["csharp"], "1.0.0")
+            self.assertEqual(versions["ruby"], "0.1.0")
 
 
 if __name__ == "__main__":
