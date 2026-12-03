@@ -1,0 +1,140 @@
+# frozen_string_literal: true
+
+$LOAD_PATH.unshift File.expand_path("../lib", __dir__)
+
+require "json"
+require "minitest/autorun"
+require "socket"
+require "xdk"
+
+# Lightweight recording HTTP adapter for unit & contract tests.
+class MockHttpAdapter
+  attr_reader :requests
+
+  def initialize(&responder)
+    @requests = []
+    @responder = responder
+  end
+
+  def call(method:, url:, headers:, body:, timeout:)
+    @requests << { method: method, url: url, headers: headers, body: body, timeout: timeout }
+    @responder.call(@requests.last, @requests.length)
+  end
+end
+
+# Real local HTTP/1.1 loopback TCPServer for end-to-end Net::HTTP + streaming tests.
+class LoopbackServer
+  attr_reader :base_url, :requests
+
+  def initialize(&handler)
+    @server = TCPServer.new("127.0.0.1", 0)
+    @port = @server.addr[1]
+    @base_url = "http://127.0.0.1:#{@port}"
+    @mutex = Mutex.new
+    @requests = []
+    @handler = handler
+    @thread = Thread.new { accept_loop }
+    @thread.report_on_exception = false if @thread.respond_to?(:report_on_exception=)
+  end
+
+  def set_handler(&block)
+    @mutex.synchronize { @handler = block }
+  end
+
+  def reset
+    @mutex.synchronize { @requests.clear }
+  end
+
+  def close
+    @server.close unless @server.closed?
+    @thread.join(2)
+  rescue StandardError
+    nil
+  end
+
+  def self.open(&handler)
+    srv = new(&handler)
+    return srv unless block_given?
+
+    # Support LoopbackServer.open { |srv| ... }
+    yield(srv)
+  ensure
+    srv&.close
+  end
+
+  private
+
+  def accept_loop
+    loop do
+      client = @server.accept
+      Thread.new(client) { |c| handle_client(c) }
+    rescue IOError, Errno::EBADF, Errno::EINVAL
+      break
+    end
+  end
+
+  def handle_client(client)
+    req_line = client.gets
+    return unless req_line
+
+    parts = req_line.strip.split(" ")
+    method = parts[0]
+    target = parts[1]
+
+    headers = {}
+    while (line = client.gets)
+      line = line.chomp
+      break if line.empty?
+
+      colon = line.index(":")
+      next unless colon
+
+      headers[line[0, colon].strip.downcase] = line[(colon + 1)..].strip
+    end
+
+    body = "".b
+    content_length = headers["content-length"].to_i
+    body = client.read(content_length) || "".b if content_length > 0
+
+    req = { method: method, target: target, headers: headers, body: body }
+    handler, idx = @mutex.synchronize do
+      @requests << req
+      [@handler, @requests.length]
+    end
+
+    handler.call(client, req, idx) if handler
+  rescue StandardError
+    nil
+  ensure
+    begin
+      client.close unless client.closed?
+    rescue StandardError
+      nil
+    end
+  end
+end
+
+def write_http_response(client, status: 200, body: "{}", content_type: "application/json", headers: {})
+  raw = body.b
+  resp = +"HTTP/1.1 #{status} OK\r\nContent-Type: #{content_type}\r\nContent-Length: #{raw.bytesize}\r\nConnection: close\r\n"
+  headers.each { |k, v| resp << "#{k}: #{v}\r\n" }
+  resp << "\r\n"
+  resp << raw
+  client.write(resp)
+end
+
+def build_test_client(adapter)
+  oauth1 = Xdk::OAuth1.new(
+    api_key: "test_api_key",
+    api_secret: "test_api_secret",
+    access_token: "test_access_token",
+    access_token_secret: "test_access_token_secret"
+  )
+  Xdk::Client.new(
+    base_url: "https://api.example.com",
+    bearer_token: "test_bearer_token",
+    access_token: "test_oauth2_token",
+    auth: oauth1,
+    http_adapter: adapter
+  )
+end

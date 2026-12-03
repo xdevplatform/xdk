@@ -1,0 +1,30 @@
+# frozen_string_literal: true
+
+require_relative "lib/xdk/version"
+
+Gem::Specification.new do |spec|
+  spec.name = "xdk"
+  spec.version = Xdk::VERSION
+  spec.authors = ["X Developer Platform"]
+  spec.summary = "Official Ruby SDK for the X API v2"
+  spec.description = <<~DESC.strip
+    Official auto-generated Ruby SDK for the X API v2. Supports Bearer Token,
+    OAuth 2.0 PKCE, and OAuth 1.0a authentication, automatic cursor pagination,
+    robust real-time streaming with keep-alive and idle-timeout recovery, and
+    zero runtime gem dependencies.
+  DESC
+  spec.homepage = "https://github.com/xdevplatform/xdk-ruby"
+  spec.license = "MIT"
+  spec.required_ruby_version = ">= 3.0"
+
+  spec.metadata = {
+    "source_code_uri" => "https://github.com/xdevplatform/xdk-ruby",
+    "documentation_uri" => "https://docs.x.com/xdks/ruby/overview",
+    "bug_tracker_uri" => "https://github.com/xdevplatform/xdk/issues"
+  }
+
+  files = Dir.glob("lib/**/*.rb")
+  %w[README.md LICENSE].each { |f| files << f if File.file?(f) }
+  spec.files = files.uniq.sort
+  spec.require_paths = ["lib"]
+end

@@ -1,0 +1,154 @@
+# frozen_string_literal: true
+
+require_relative "test_helper"
+
+class CoreTest < Minitest::Test
+  def test_version_and_user_agent
+    refute_empty Xdk::VERSION
+    assert Xdk::USER_AGENT.start_with?("xdk-ruby/")
+  end
+
+  def test_auth_priority_for_read_and_write_operations
+    oauth1 = Xdk::OAuth1.new(
+      api_key: "ck",
+      api_secret: "cs",
+      access_token: "at",
+      access_token_secret: "ats"
+    )
+    client = Xdk::Client.new(
+      bearer_token: "bt",
+      access_token: "oauth2-tok",
+      auth: oauth1
+    )
+
+    all_schemes = %w[BearerToken OAuth2UserToken UserToken]
+    assert_equal :bearer_token, client.select_auth_scheme(all_schemes, "GET")
+    assert_equal :oauth1, client.select_auth_scheme(all_schemes, "POST")
+    assert_equal :oauth1, client.select_auth_scheme(all_schemes, "DELETE")
+    assert_nil client.select_auth_scheme([], "GET")
+
+    # Single-scheme endpoint
+    assert_equal :oauth2_user_context, client.select_auth_scheme(["OAuth2UserToken"], "GET")
+
+    # Missing required credentials raises AuthenticationError
+    no_auth = Xdk::Client.new
+    assert_raises(Xdk::AuthenticationError) do
+      no_auth.select_auth_scheme(["BearerToken"], "GET")
+    end
+  end
+
+  def test_oauth1_hmac_sha1_signature_header
+    oauth1 = Xdk::OAuth1.new(
+      api_key: "xvz1evFS4wEEPTGEFPHBog",
+      api_secret: "kAcSOqF21Fu85e7zjz7ZN2U4ZRhfV3WpwPAoE3Z7kBw",
+      access_token: "370773112-GmHxMAgYyLbNEtIKZeRNFsMKPR9EyMZeS9weJAEb",
+      access_token_secret: "LswwdoUaIvS8ltyTt5jkRh4J50vUPVVHtR2YPi5kE"
+    )
+
+    header = oauth1.build_request_header(
+      method: "POST",
+      url: "https://api.x.com/2/tweets?include_entities=true",
+      timestamp: 1_318_622_958,
+      nonce: "kYjzVBB8Y0ZFabxSWbWovY3uYSQ2pTgmZeNu2VS4cg"
+    )
+
+    assert header.start_with?("OAuth ")
+    assert_includes header, 'oauth_consumer_key="xvz1evFS4wEEPTGEFPHBog"'
+    assert_includes header, 'oauth_signature_method="HMAC-SHA1"'
+    assert_includes header, 'oauth_timestamp="1318622958"'
+    assert_includes header, 'oauth_nonce="kYjzVBB8Y0ZFabxSWbWovY3uYSQ2pTgmZeNu2VS4cg"'
+    assert_includes header, 'oauth_token="370773112-GmHxMAgYyLbNEtIKZeRNFsMKPR9EyMZeS9weJAEb"'
+    assert_includes header, 'oauth_version="1.0"'
+    assert_includes header, 'oauth_signature="'
+  end
+
+  def test_oauth2_pkce_authorization_url
+    auth = Xdk::OAuth2PKCEAuth.new(
+      client_id: "my-client-id",
+      redirect_uri: "http://localhost:8080/callback",
+      scope: %w[tweet.read users.read offline.access]
+    )
+    url = auth.get_authorization_url(state: "xyz123")
+    uri = URI.parse(url)
+    params = URI.decode_www_form(uri.query).to_h
+
+    assert_equal "https", uri.scheme
+    assert_equal "x.com", uri.host
+    assert_equal "/i/oauth2/authorize", uri.path
+    assert_equal "code", params["response_type"]
+    assert_equal "my-client-id", params["client_id"]
+    assert_equal "S256", params["code_challenge_method"]
+    assert_equal "tweet.read users.read offline.access", params["scope"]
+    assert_equal "xyz123", params["state"]
+    refute_empty auth.code_verifier
+    refute_empty auth.code_challenge
+  end
+
+  def test_retry_on_429_and_rebuilds_headers_per_attempt
+    attempts = 0
+    adapter = MockHttpAdapter.new do |_req, count|
+      attempts = count
+      if count == 1
+        Xdk::HttpResponse.new(
+          status: 429,
+          headers: { "retry-after" => "0.01", "x-request-id" => "req-429" },
+          body: '{"title":"Too Many Requests","detail":"Rate limited"}'
+        )
+      else
+        Xdk::HttpResponse.new(status: 200, headers: { "content-type" => "application/json" }, body: '{"data":{"ok":true}}')
+      end
+    end
+
+    oauth1 = Xdk::OAuth1.new(api_key: "ck", api_secret: "cs", access_token: "at", access_token_secret: "ats")
+    client = Xdk::Client.new(
+      base_url: "https://api.example.com",
+      auth: oauth1,
+      max_retries: 2,
+      retry_backoff: 0.01,
+      http_adapter: adapter
+    )
+
+    res = client.execute_request(method: "POST", path: "/2/test", schemes: ["UserToken"], body: { text: "hi" })
+    assert_equal({ "data" => { "ok" => true } }, res)
+    assert_equal 2, attempts
+    refute_equal adapter.requests[0][:headers]["Authorization"], adapter.requests[1][:headers]["Authorization"]
+    assert_equal Xdk::USER_AGENT, adapter.requests[0][:headers]["User-Agent"]
+  end
+
+  def test_api_error_exposes_status_request_id_retry_after_and_json
+    adapter = MockHttpAdapter.new do
+      Xdk::HttpResponse.new(
+        status: 429,
+        headers: { "x-request-id" => "abc123def4567890", "retry-after" => "42" },
+        body: '{"title":"Too Many Requests","detail":"Limit exceeded"}'
+      )
+    end
+    client = Xdk::Client.new(base_url: "https://api.example.com", bearer_token: "bt", http_adapter: adapter)
+
+    err = assert_raises(Xdk::ApiError) do
+      client.execute_request(method: "GET", path: "/2/test", schemes: ["BearerToken"])
+    end
+    assert_equal 429, err.status
+    assert_equal "abc123def4567890", err.request_id
+    assert_equal 42.0, err.retry_after
+    assert_equal "Limit exceeded", err.json["detail"]
+    assert_includes err.message, "HTTP 429"
+    assert_includes err.message, "abc123def4567890"
+  end
+
+  def test_paginator_stops_when_token_absent_or_repeated
+    pages = [
+      { "data" => [1, 2], "meta" => { "next_token" => "t2" } },
+      { "data" => [3], "meta" => { "next_token" => "t2" } }
+    ]
+    idx = 0
+    collected = Xdk::Paginator.paginate do |_tok|
+      page = pages[idx]
+      idx += 1
+      page
+    end.to_a
+    assert_equal 2, collected.length
+    assert_equal [1, 2], collected[0]["data"]
+    assert_equal [3], collected[1]["data"]
+  end
+end

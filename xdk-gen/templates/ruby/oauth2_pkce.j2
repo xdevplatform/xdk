@@ -1,0 +1,153 @@
+# frozen_string_literal: true
+
+require "digest"
+require "json"
+require "net/http"
+require "securerandom"
+require "uri"
+
+module Xdk
+  # OAuth 2.0 PKCE (S256) authentication handler for the X API.
+  class OAuth2PKCEAuth
+    attr_reader :base_url, :authorization_base_url, :client_id, :client_secret,
+                :redirect_uri, :scope, :code_verifier, :code_challenge
+    attr_accessor :token
+
+    def initialize(
+      base_url: "https://api.x.com",
+      authorization_base_url: "https://x.com/i",
+      client_id: nil,
+      client_secret: nil,
+      redirect_uri: nil,
+      token: nil,
+      scope: nil
+    )
+      @base_url = base_url.chomp("/")
+      @authorization_base_url = authorization_base_url.chomp("/")
+      @client_id = client_id
+      @client_secret = client_secret
+      @redirect_uri = redirect_uri
+      @token = token ? stringify_keys(token) : nil
+      @scope = scope.is_a?(Array) ? scope.join(" ") : scope
+      @code_verifier = nil
+      @code_challenge = nil
+
+      if @token && @token["expires_in"] && !@token.key?("expires_at")
+        @token["expires_at"] = Time.now.to_f + @token["expires_in"].to_f
+      end
+    end
+
+    def access_token
+      @token ? @token["access_token"] : nil
+    end
+
+    def set_pkce_parameters(code_verifier, code_challenge = nil)
+      @code_verifier = code_verifier
+      @code_challenge = code_challenge || generate_code_challenge(code_verifier)
+    end
+
+    def get_authorization_url(state: nil)
+      if @code_verifier.nil? || @code_challenge.nil?
+        @code_verifier = generate_code_verifier
+        @code_challenge = generate_code_challenge(@code_verifier)
+      end
+
+      params = {
+        "response_type" => "code",
+        "client_id" => @client_id,
+        "redirect_uri" => @redirect_uri,
+        "code_challenge" => @code_challenge,
+        "code_challenge_method" => "S256"
+      }
+      params["scope"] = @scope if @scope && !@scope.empty?
+      params["state"] = state if state && !state.empty?
+
+      "#{@authorization_base_url}/oauth2/authorize?#{URI.encode_www_form(params)}"
+    end
+
+    def exchange_code(code, code_verifier: nil)
+      verifier = code_verifier || @code_verifier
+      unless verifier && !verifier.empty?
+        raise AuthenticationError, "Code verifier is required. Call get_authorization_url or set_pkce_parameters first."
+      end
+
+      params = {
+        "grant_type" => "authorization_code",
+        "code" => code,
+        "redirect_uri" => @redirect_uri,
+        "code_verifier" => verifier
+      }
+      post_token(params)
+    end
+
+    def fetch_token(authorization_response)
+      uri = URI.parse(authorization_response)
+      query = URI.decode_www_form(uri.query.to_s).to_h
+      code = query["code"]
+      raise AuthenticationError, "No authorization code found in callback URL" unless code && !code.empty?
+
+      exchange_code(code)
+    end
+
+    def refresh_token
+      refresh = @token && @token["refresh_token"]
+      raise AuthenticationError, "No refresh token available" unless refresh && !refresh.empty?
+
+      params = {
+        "grant_type" => "refresh_token",
+        "refresh_token" => refresh
+      }
+      post_token(params)
+    end
+
+    def token_expired?
+      return true unless @token && @token["access_token"]
+      return false unless @token["expires_at"]
+
+      Time.now.to_f >= (@token["expires_at"].to_f - 10.0)
+    end
+
+    private
+
+    def generate_code_verifier
+      SecureRandom.urlsafe_base64(96)[0, 128]
+    end
+
+    def generate_code_challenge(verifier)
+      digest = Digest::SHA256.digest(verifier.encode(Encoding::UTF_8))
+      [digest].pack("m0").tr("+/", "-_").delete("=")
+    end
+
+    def post_token(params)
+      uri = URI.parse("#{@base_url}/2/oauth2/token")
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = uri.scheme == "https"
+      req = Net::HTTP::Post.new(uri.request_uri)
+      req["Content-Type"] = "application/x-www-form-urlencoded"
+      req["User-Agent"] = Xdk::USER_AGENT
+
+      if @client_secret && !@client_secret.empty?
+        creds = ["#{@client_id}:#{@client_secret}".b].pack("m0")
+        req["Authorization"] = "Basic #{creds}"
+      else
+        params["client_id"] = @client_id
+      end
+
+      req.body = URI.encode_www_form(params)
+      res = http.request(req)
+      unless res.code.to_i.between?(200, 299)
+        raise ApiError.new(status: res.code.to_i, body: res.body.to_s, headers: res.to_hash)
+      end
+
+      parsed = JSON.parse(res.body)
+      if parsed["expires_in"]
+        parsed["expires_at"] = Time.now.to_f + parsed["expires_in"].to_f
+      end
+      @token = parsed
+    end
+
+    def stringify_keys(hash)
+      hash.each_with_object({}) { |(k, v), out| out[k.to_s] = v }
+    end
+  end
+end

@@ -1,0 +1,315 @@
+# frozen_string_literal: true
+
+require "json"
+require "uri"
+
+module Xdk
+  # Primary client for interacting with the X API v2.
+  class Client
+    WRITE_METHODS = %w[POST PUT DELETE PATCH].freeze
+
+    attr_reader :base_url, :bearer_token, :oauth2_auth, :auth, :http_client
+    {% for tag in tags %}
+    attr_reader :{{ tag.property_name | rb_ident }}
+    {% endfor %}
+
+    def initialize(
+      base_url: "https://api.x.com",
+      bearer_token: nil,
+      access_token: nil,
+      client_id: nil,
+      client_secret: nil,
+      redirect_uri: nil,
+      token: nil,
+      scope: nil,
+      authorization_base_url: "https://x.com/i",
+      auth: nil,
+      oauth2_auth: nil,
+      timeout: nil,
+      max_retries: 0,
+      retry_backoff: 0.5,
+      http_adapter: nil
+    )
+      @base_url = base_url.chomp("/")
+      @bearer_token = bearer_token
+      @auth = auth
+      @http_client = HttpClient.new(
+        timeout: timeout,
+        max_retries: max_retries,
+        retry_backoff: retry_backoff,
+        http_adapter: http_adapter
+      )
+
+      @access_token = if token.is_a?(Hash) && (token["access_token"] || token[:access_token])
+                        token["access_token"] || token[:access_token]
+                      else
+                        access_token
+                      end
+
+      @oauth2_auth = oauth2_auth
+      if @oauth2_auth.nil? && (client_id || token)
+        @oauth2_auth = OAuth2PKCEAuth.new(
+          base_url: @base_url,
+          authorization_base_url: authorization_base_url,
+          client_id: client_id,
+          client_secret: client_secret,
+          redirect_uri: redirect_uri,
+          token: token,
+          scope: scope
+        )
+      end
+      if @oauth2_auth&.access_token
+        @access_token = @oauth2_auth.access_token
+      end
+
+      {% for tag in tags %}
+      @{{ tag.property_name | rb_ident }} = Clients::{{ tag.class_name }}Client.new(self)
+      {% endfor %}
+    end
+
+    def token
+      @oauth2_auth&.token
+    end
+
+    def access_token
+      return @oauth2_auth.access_token if @oauth2_auth&.access_token
+
+      @access_token
+    end
+
+    def access_token=(value)
+      @access_token = value
+      @oauth2_auth.token["access_token"] = value if @oauth2_auth&.token.is_a?(Hash)
+    end
+
+    def get_authorization_url(state: nil)
+      raise AuthenticationError, "OAuth2 credentials not configured" unless @oauth2_auth
+
+      @oauth2_auth.get_authorization_url(state: state)
+    end
+
+    def exchange_code(code, code_verifier: nil)
+      raise AuthenticationError, "OAuth2 credentials not configured" unless @oauth2_auth
+
+      tok = @oauth2_auth.exchange_code(code, code_verifier: code_verifier)
+      @access_token = tok["access_token"] if tok && tok["access_token"]
+      tok
+    end
+
+    def fetch_token(authorization_response)
+      raise AuthenticationError, "OAuth2 credentials not configured" unless @oauth2_auth
+
+      tok = @oauth2_auth.fetch_token(authorization_response)
+      @access_token = tok["access_token"] if tok && tok["access_token"]
+      tok
+    end
+
+    def refresh_token
+      raise AuthenticationError, "OAuth2 credentials not configured" unless @oauth2_auth
+
+      tok = @oauth2_auth.refresh_token
+      @access_token = tok["access_token"] if tok && tok["access_token"]
+      tok
+    end
+
+    def token_expired?
+      return true unless @oauth2_auth
+
+      @oauth2_auth.token_expired?
+    end
+
+    # Select authentication scheme per endpoint security requirements:
+    # - Single scheme: use it if available
+    # - Multiple schemes: write ops prefer OAuth1 > OAuth2 > Bearer;
+    #   read ops prefer Bearer > OAuth2 > OAuth1
+    # - Empty schemes: unauthenticated endpoint
+    def select_auth_scheme(schemes, http_method)
+      return nil if schemes.nil? || schemes.empty?
+
+      has_bearer = !@bearer_token.nil? && !@bearer_token.empty?
+      has_oauth2 = !access_token.nil? && !access_token.empty?
+      has_oauth1 = !@auth.nil? && !@auth.access_token.nil?
+
+      selected = if schemes.length == 1
+                   case schemes.first
+                   when "BearerToken" then has_bearer ? :bearer_token : nil
+                   when "OAuth2UserToken" then has_oauth2 ? :oauth2_user_context : nil
+                   when "UserToken" then has_oauth1 ? :oauth1 : nil
+                   end
+                 elsif WRITE_METHODS.include?(http_method.to_s.upcase)
+                   if schemes.include?("UserToken") && has_oauth1
+                     :oauth1
+                   elsif schemes.include?("OAuth2UserToken") && has_oauth2
+                     :oauth2_user_context
+                   elsif schemes.include?("BearerToken") && has_bearer
+                     :bearer_token
+                   end
+                 else
+                   if schemes.include?("BearerToken") && has_bearer
+                     :bearer_token
+                   elsif schemes.include?("OAuth2UserToken") && has_oauth2
+                     :oauth2_user_context
+                   elsif schemes.include?("UserToken") && has_oauth1
+                     :oauth1
+                   end
+                 end
+
+      unless selected
+        raise AuthenticationError,
+              "Authentication required for this endpoint. Accepted schemes: #{schemes.join(', ')}"
+      end
+
+      selected
+    end
+
+    # Build fresh request headers (including Authorization) for one attempt.
+    def build_auth_headers(selected_auth, http_method:, url:, query:, base_headers:)
+      headers = base_headers.dup
+      case selected_auth
+      when :oauth1
+        full_url = @http_client.append_query(url, query)
+        headers["Authorization"] = @auth.build_request_header(
+          method: http_method.to_s.upcase,
+          url: full_url
+        )
+      when :bearer_token
+        tok = @bearer_token || access_token
+        headers["Authorization"] = "Bearer #{tok}" if tok
+      when :oauth2_user_context
+        refresh_token if @oauth2_auth && token && token_expired?
+        tok = access_token
+        headers["Authorization"] = "Bearer #{tok}" if tok
+      end
+      headers
+    end
+
+    # Perform a standard (non-streaming) API request.
+    def execute_request(
+      method:,
+      path:,
+      schemes:,
+      query: {},
+      headers: {},
+      body: nil,
+      binary_request: false,
+      binary_response: false
+    )
+      url = "#{@base_url}#{path}"
+      selected_auth = select_auth_scheme(schemes, method)
+
+      req_headers = headers.dup
+      encoded_body = nil
+      unless body.nil?
+        if binary_request
+          req_headers["Content-Type"] ||= "application/octet-stream"
+          encoded_body = body.b
+        else
+          req_headers["Content-Type"] ||= "application/json"
+          payload = body.respond_to?(:to_h) && !body.is_a?(Array) ? body.to_h : body
+          encoded_body = payload.is_a?(String) ? payload : JSON.generate(payload)
+        end
+      end
+
+      factory = lambda do
+        build_auth_headers(
+          selected_auth,
+          http_method: method,
+          url: url,
+          query: query,
+          base_headers: req_headers
+        )
+      end
+
+      response = @http_client.request(
+        method: method,
+        url: url,
+        query: query,
+        headers_factory: factory,
+        body: encoded_body
+      )
+
+      unless response.status.between?(200, 299)
+        raise ApiError.new(status: response.status, body: response.body, headers: response.headers)
+      end
+
+      return response.body.b if binary_response
+      return {} if response.status == 204 || response.body.nil? || response.body.empty?
+
+      JSON.parse(response.body)
+    end
+
+    # Execute a paginated request, returning an Enumerator of response pages.
+    def execute_paginated(
+      method:,
+      path:,
+      schemes:,
+      pagination_param:,
+      initial_token: nil,
+      base_query: {},
+      headers: {},
+      body: nil,
+      binary_request: false
+    )
+      Paginator.paginate(initial_token: initial_token) do |page_token|
+        page_query = base_query.dup
+        page_query[pagination_param] = page_token if page_token && !page_token.empty?
+        execute_request(
+          method: method,
+          path: path,
+          schemes: schemes,
+          query: page_query,
+          headers: headers,
+          body: body,
+          binary_request: binary_request,
+          binary_response: false
+        )
+      end
+    end
+
+    # Execute a streaming request, yielding parsed JSON events.
+    def execute_stream(
+      method:,
+      path:,
+      schemes:,
+      query: {},
+      headers: {},
+      body: nil,
+      stream_config: nil,
+      &block
+    )
+      url = "#{@base_url}#{path}"
+      selected_auth = select_auth_scheme(schemes, method)
+
+      req_headers = { "Accept" => "application/json" }.merge(headers)
+      encoded_body = nil
+      unless body.nil?
+        req_headers["Content-Type"] ||= "application/json"
+        payload = body.respond_to?(:to_h) && !body.is_a?(Array) ? body.to_h : body
+        encoded_body = payload.is_a?(String) ? payload : JSON.generate(payload)
+      end
+
+      factory = lambda do
+        build_auth_headers(
+          selected_auth,
+          http_method: method,
+          url: url,
+          query: query,
+          base_headers: req_headers
+        )
+      end
+
+      # Validate auth eagerly before opening stream.
+      factory.call
+
+      Streaming.stream_with_retry(
+        method: method,
+        url: url,
+        query: query,
+        headers_factory: factory,
+        body: encoded_body,
+        config: stream_config,
+        &block
+      )
+    end
+  end
+end

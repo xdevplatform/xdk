@@ -14,7 +14,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 CONFIG_FILE="$ROOT_DIR/xdk-config.toml"
 
-VALID_SDKS=("python" "typescript" "java" "csharp")
+VALID_SDKS=("python" "typescript" "java" "csharp" "ruby")
 VALID_BUMPS=("patch" "minor" "major" "beta")
 
 # Colors for output
@@ -32,6 +32,7 @@ print_usage() {
     echo "  typescript   TypeScript SDK"
     echo "  java         Java SDK"
     echo "  csharp       C# SDK"
+    echo "  ruby         Ruby SDK"
     echo "  all          All SDKs"
     echo ""
     echo "Bump types:"

@@ -1,8 +1,8 @@
 # XDK SDK Generator
 
 .PHONY: all check build test clean help
-.PHONY: generate python typescript java csharp
-.PHONY: test-python test-typescript test-java test-csharp test-sdks
+.PHONY: generate python typescript java csharp ruby
+.PHONY: test-python test-typescript test-java test-csharp test-ruby test-sdks
 .PHONY: fmt clippy test-generator
 .PHONY: versions
 
@@ -16,7 +16,7 @@ all: check test-generator
 # SDK Generation (local dev)
 # =====================================
 
-generate: python typescript java csharp
+generate: python typescript java csharp ruby
 
 python:
 	cargo run -- python --latest true
@@ -30,11 +30,14 @@ java:
 csharp:
 	cargo run -- csharp --latest true
 
+ruby:
+	cargo run -- ruby --latest true
+
 # =====================================
 # SDK Testing (local dev)
 # =====================================
 
-test-sdks: test-python test-typescript test-java test-csharp
+test-sdks: test-python test-typescript test-java test-csharp test-ruby
 
 test-python: python
 	cd xdk/python && uv sync && uv run pytest tests/ -v
@@ -47,6 +50,9 @@ test-java: java
 
 test-csharp: csharp
 	cd xdk/csharp && dotnet test --nologo
+
+test-ruby: ruby
+	cd xdk/ruby && bundle exec rake test
 
 # =====================================
 # Generator
@@ -73,14 +79,14 @@ test: test-generator test-sdks
 # =====================================
 
 versions:
-	@grep -E "^(python|typescript|java|csharp) = " xdk-config.toml
+	@grep -E "^(python|typescript|java|csharp|ruby) = " xdk-config.toml
 
 # =====================================
 # Cleanup
 # =====================================
 
 clean:
-	rm -rf xdk/python xdk/typescript xdk/java xdk/csharp
+	rm -rf xdk/python xdk/typescript xdk/java xdk/csharp xdk/ruby
 
 cargo-clean:
 	cargo clean

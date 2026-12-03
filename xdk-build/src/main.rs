@@ -5,6 +5,7 @@ mod docs;
 mod error;
 mod java;
 mod python;
+mod ruby;
 mod typescript;
 mod utils;
 
@@ -77,6 +78,20 @@ enum Commands {
 
         /// Output directory for the generated SDK
         #[arg(short, long, default_value = "xdk/csharp")]
+        output: PathBuf,
+    },
+    /// Generate a Ruby SDK from an OpenAPI specification
+    #[command(name = "ruby")]
+    Ruby {
+        /// Path to the OpenAPI specification file
+        #[arg(short, long)]
+        spec: Option<PathBuf>,
+
+        #[arg(short, long)]
+        latest: Option<bool>,
+
+        /// Output directory for the generated SDK
+        #[arg(short, long, default_value = "xdk/ruby")]
         output: PathBuf,
     },
     /// Generate Mintlify SDK reference MDX, OpenAPI Overlay code samples, and docs.json navigation
@@ -184,6 +199,14 @@ async fn main() -> Result<()> {
         } => load_openapi_spec(spec, latest).await.and_then(|openapi| {
             log_info!("Specification parsed successfully.");
             csharp::generate(&openapi, &output)
+        }),
+        Commands::Ruby {
+            spec,
+            output,
+            latest,
+        } => load_openapi_spec(spec, latest).await.and_then(|openapi| {
+            log_info!("Specification parsed successfully.");
+            ruby::generate(&openapi, &output)
         }),
         Commands::Docs {
             spec,

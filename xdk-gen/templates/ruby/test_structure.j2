@@ -1,0 +1,20 @@
+# frozen_string_literal: true
+
+require_relative "../test_helper"
+
+class {{ tag.class_name }}StructureTest < Minitest::Test
+  def test_client_property_exists_on_main_client
+    client = Xdk::Client.new(bearer_token: "test-token")
+    sub = client.{{ tag.property_name | rb_ident }}
+    assert_instance_of Xdk::Clients::{{ tag.class_name }}Client, sub
+  end
+
+  {% for structural_test in test_spec.structural_tests %}
+  def test_all_expected_methods_exist
+    sub = Xdk::Client.new(bearer_token: "test-token").{{ tag.property_name | rb_ident }}
+    {% for method in structural_test.methods %}
+    assert_respond_to sub, :{{ method.method_name | rb_ident }}
+    {% endfor %}
+  end
+  {% endfor %}
+end

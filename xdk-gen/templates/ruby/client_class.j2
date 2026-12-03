@@ -1,0 +1,175 @@
+# frozen_string_literal: true
+
+require "uri"
+
+module Xdk
+  module Clients
+    # Auto-generated {{ tag.display_name }} client for the X API v2.
+    class {{ tag.class_name }}Client
+      def initialize(client)
+        @client = client
+      end
+{%- for operation in operations %}
+{%- set ns = namespace(
+  has_bearer = false,
+  has_oauth2 = false,
+  has_oauth1 = false,
+  is_paginated = false,
+  pagination_param = "",
+  pagination_var = "",
+  binary_request = false,
+  binary_response = false
+) %}
+{%- if operation.security %}
+  {%- for sec_req in operation.security %}
+    {%- for scheme_name in sec_req %}
+      {%- if scheme_name == "BearerToken" %}{% set ns.has_bearer = true %}{% endif %}
+      {%- if scheme_name == "OAuth2UserToken" %}{% set ns.has_oauth2 = true %}{% endif %}
+      {%- if scheme_name == "UserToken" %}{% set ns.has_oauth1 = true %}{% endif %}
+    {%- endfor %}
+  {%- endfor %}
+{%- endif %}
+{%- if operation.parameters %}
+  {%- for p in operation.parameters %}
+    {%- if p.location == "query" and p.original_name == "pagination_token" %}
+      {%- set ns.is_paginated = true %}
+      {%- set ns.pagination_param = "pagination_token" %}
+      {%- set ns.pagination_var = p.variable_name | rb_ident %}
+    {%- elif p.location == "query" and p.original_name == "next_token" and not ns.is_paginated %}
+      {%- set ns.is_paginated = true %}
+      {%- set ns.pagination_param = "next_token" %}
+      {%- set ns.pagination_var = p.variable_name | rb_ident %}
+    {%- endif %}
+  {%- endfor %}
+{%- endif %}
+{%- if operation.request_body and operation.request_body.content and "application/octet-stream" in operation.request_body.content and "application/json" not in operation.request_body.content %}
+  {%- set ns.binary_request = true %}
+{%- endif %}
+{%- if operation.responses and (("200" in operation.responses and operation.responses["200"].content and "application/octet-stream" in operation.responses["200"].content) or ("201" in operation.responses and operation.responses["201"].content and "application/octet-stream" in operation.responses["201"].content)) %}
+  {%- set ns.binary_response = true %}
+{%- endif %}
+{%- set arg_ns = namespace(parts = [], seen = []) %}
+{%- if operation.parameters %}
+  {%- for param in operation.parameters | selectattr('required') %}
+    {%- if param.original_name %}
+      {%- set vname = param.variable_name | rb_ident %}
+      {%- if vname not in arg_ns.seen %}
+        {%- set arg_ns.seen = arg_ns.seen + [vname] %}
+        {%- set arg_ns.parts = arg_ns.parts + [vname ~ ":"] %}
+      {%- endif %}
+    {%- endif %}
+  {%- endfor %}
+{%- endif %}
+{%- if operation.request_body and operation.request_body.required %}
+  {%- if "body" not in arg_ns.seen %}
+    {%- set arg_ns.seen = arg_ns.seen + ["body"] %}
+    {%- set arg_ns.parts = arg_ns.parts + ["body:"] %}
+  {%- endif %}
+{%- endif %}
+{%- if operation.parameters %}
+  {%- for param in operation.parameters | rejectattr('required') %}
+    {%- if param.original_name %}
+      {%- set vname = param.variable_name | rb_ident %}
+      {%- if vname not in arg_ns.seen %}
+        {%- set arg_ns.seen = arg_ns.seen + [vname] %}
+        {%- set arg_ns.parts = arg_ns.parts + [vname ~ ": nil"] %}
+      {%- endif %}
+    {%- endif %}
+  {%- endfor %}
+{%- endif %}
+{%- if operation.request_body and not operation.request_body.required %}
+  {%- if "body" not in arg_ns.seen %}
+    {%- set arg_ns.seen = arg_ns.seen + ["body"] %}
+    {%- set arg_ns.parts = arg_ns.parts + ["body: nil"] %}
+  {%- endif %}
+{%- endif %}
+{%- if operation.is_streaming %}
+  {%- set arg_ns.parts = arg_ns.parts + ["stream_config: nil"] %}
+{%- endif %}
+{%- set scheme_ns = namespace(list = []) %}
+{%- if ns.has_bearer %}{% set scheme_ns.list = scheme_ns.list + ['"BearerToken"'] %}{% endif %}
+{%- if ns.has_oauth2 %}{% set scheme_ns.list = scheme_ns.list + ['"OAuth2UserToken"'] %}{% endif %}
+{%- if ns.has_oauth1 %}{% set scheme_ns.list = scheme_ns.list + ['"UserToken"'] %}{% endif %}
+
+      # {{ operation.summary | default(operation.method_name) | replace("\n", " ") }}
+      def {{ operation.method_name | rb_ident }}({{ arg_ns.parts | join(", ") }}{% if operation.is_streaming or ns.is_paginated %}{% if arg_ns.parts %}, {% endif %}&block{% endif %})
+        path = +{{ operation.path | rb_string }}
+{%- if operation.parameters %}
+  {%- for param in operation.parameters %}
+    {%- if param.location == "path" %}
+        path.gsub!({{ ("{" ~ param.original_name ~ "}") | rb_string }}, URI.encode_www_form_component({{ param.variable_name | rb_ident }}.to_s))
+    {%- endif %}
+  {%- endfor %}
+{%- endif %}
+
+        query = {}
+{%- if operation.parameters %}
+  {%- for param in operation.parameters %}
+    {%- if param.location == "query" and (not ns.is_paginated or param.original_name != ns.pagination_param) %}
+        unless {{ param.variable_name | rb_ident }}.nil?
+      {%- if param.param_type == "array" %}
+          query[{{ param.original_name | rb_string }}] = {{ param.variable_name | rb_ident }}.is_a?(Array) ? {{ param.variable_name | rb_ident }}.map(&:to_s).join(",") : {{ param.variable_name | rb_ident }}.to_s
+      {%- elif param.param_type == "boolean" %}
+          query[{{ param.original_name | rb_string }}] = {{ param.variable_name | rb_ident }}.to_s.downcase
+      {%- else %}
+          query[{{ param.original_name | rb_string }}] = {{ param.variable_name | rb_ident }}.to_s
+      {%- endif %}
+        end
+    {%- endif %}
+  {%- endfor %}
+{%- endif %}
+
+        headers = {}
+{%- if operation.parameters %}
+  {%- for param in operation.parameters %}
+    {%- if param.location == "header" %}
+        headers[{{ param.original_name | rb_string }}] = {{ param.variable_name | rb_ident }}.to_s unless {{ param.variable_name | rb_ident }}.nil?
+    {%- endif %}
+  {%- endfor %}
+{%- endif %}
+
+{%- if operation.is_streaming %}
+        @client.execute_stream(
+          method: {{ operation.method | upper | rb_string }},
+          path: path,
+          schemes: [{{ scheme_ns.list | join(", ") }}],
+          query: query,
+          headers: headers,
+{%- if operation.request_body %}
+          body: body,
+{%- endif %}
+          stream_config: stream_config,
+          &block
+        )
+{%- elif ns.is_paginated %}
+        enum = @client.execute_paginated(
+          method: {{ operation.method | upper | rb_string }},
+          path: path,
+          schemes: [{{ scheme_ns.list | join(", ") }}],
+          pagination_param: {{ ns.pagination_param | rb_string }},
+          initial_token: {{ ns.pagination_var }},
+          base_query: query,
+          headers: headers{% if operation.request_body %},
+          body: body,
+          binary_request: {{ "true" if ns.binary_request else "false" }}{% endif %}
+        )
+        block ? enum.each(&block) : enum
+{%- else %}
+        @client.execute_request(
+          method: {{ operation.method | upper | rb_string }},
+          path: path,
+          schemes: [{{ scheme_ns.list | join(", ") }}],
+          query: query,
+          headers: headers,
+{%- if operation.request_body %}
+          body: body,
+          binary_request: {{ "true" if ns.binary_request else "false" }},
+{%- endif %}
+          binary_response: {{ "true" if ns.binary_response else "false" }}
+        )
+{%- endif %}
+      end
+{%- endfor %}
+    end
+  end
+end

@@ -1,0 +1,66 @@
+# frozen_string_literal: true
+
+require "json"
+
+module Xdk
+  # Base exception for all XDK errors.
+  class Error < StandardError; end
+
+  # Raised when required authentication credentials are missing or invalid.
+  class AuthenticationError < Error; end
+
+  # Raised when pagination encounters an invalid configuration or state.
+  class PaginationError < Error; end
+
+  # Raised when the X API returns a non-2xx HTTP status code.
+  class ApiError < Error
+    attr_reader :status, :headers, :body, :json, :request_id, :retry_after
+
+    def initialize(status:, body: "", headers: {}, message: nil)
+      @status = status.to_i
+      @headers = normalize_headers(headers)
+      @body = body.to_s
+      @json = parse_json(@body)
+      @request_id = @headers["x-request-id"]
+      @retry_after = parse_retry_after(@headers["retry-after"])
+      super(message || build_message)
+    end
+
+    private
+
+    def normalize_headers(raw)
+      return {} unless raw
+
+      out = {}
+      raw.each { |k, v| out[k.to_s.downcase] = v.is_a?(Array) ? v.first : v }
+      out
+    end
+
+    def parse_json(text)
+      return nil if text.nil? || text.empty?
+
+      JSON.parse(text)
+    rescue JSON::ParserError
+      nil
+    end
+
+    def parse_retry_after(raw)
+      return nil if raw.nil? || raw.to_s.empty?
+
+      Float(raw)
+    rescue ArgumentError, TypeError
+      nil
+    end
+
+    def build_message
+      detail = if @json.is_a?(Hash)
+                 @json["detail"] || @json["title"] || @json["error_description"] || @json["error"]
+               end
+      msg = +"HTTP #{@status}"
+      msg << ": #{detail}" if detail && !detail.to_s.empty?
+      msg << " (x-request-id: #{@request_id})" if @request_id && !@request_id.empty?
+      msg << ": #{@body[0, 300]}" if (!detail || detail.to_s.empty?) && !@body.empty?
+      msg
+    end
+  end
+end

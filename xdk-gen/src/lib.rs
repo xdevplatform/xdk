@@ -33,9 +33,11 @@
 pub use csharp::CSharp;
 pub use java::Java;
 pub use python::Python;
+pub use ruby::Ruby;
 pub use typescript::TypeScript;
 
 mod csharp;
 mod java;
 mod python;
+mod ruby;
 mod typescript;

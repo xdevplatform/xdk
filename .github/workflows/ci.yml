@@ -175,3 +175,51 @@ jobs:
 
       - name: Build and Test
         run: cd xdk/csharp && dotnet build --nologo -warnaserror && dotnet test --no-build --nologo
+
+  # ============================================
+  # Generate and Test Ruby SDK
+  # ============================================
+  ruby-sdk:
+    name: Ruby SDK
+    needs: generator
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Generate Ruby SDK
+        run: cargo run -- ruby --latest true
+
+      - name: Setup Ruby (3.3)
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+          working-directory: xdk/ruby
+
+      - name: Run tests (Ruby 3.3)
+        working-directory: xdk/ruby
+        run: bundle exec rake test
+
+      - name: Verify gem build
+        working-directory: xdk/ruby
+        run: gem build xdk.gemspec && rm -f xdk-*.gem
+
+      - name: Clear Ruby 3.3 Gemfile.lock before Ruby 3.1
+        run: rm -f xdk/ruby/Gemfile.lock
+
+      - name: Setup Ruby (3.1 floor)
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.1'
+          bundler-cache: true
+          working-directory: xdk/ruby
+
+      - name: Run tests (Ruby 3.1)
+        working-directory: xdk/ruby
+        run: bundle exec rake test

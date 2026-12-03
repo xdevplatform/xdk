@@ -65,7 +65,12 @@ fn add_generated_header(template_name: &str, content: &str, output_path: Option<
 fn get_header_for_file(template_name: &str, output_path: Option<&str>) -> String {
     // Determine file extension from output path if available
     let file_type = if let Some(path) = output_path {
-        if path.ends_with(".py") {
+        if path.ends_with(".py")
+            || path.ends_with(".rb")
+            || path.ends_with(".gemspec")
+            || path.ends_with("Gemfile")
+            || path.ends_with("Rakefile")
+        {
             "python"
         } else if path.ends_with(".ts")
             || path.ends_with(".js")

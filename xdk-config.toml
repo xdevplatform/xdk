@@ -14,3 +14,6 @@ java = "0.4.0"
 # C# SDK version
 csharp = "0.3.2"
 
+# Ruby SDK version
+ruby = "0.1.0"
+

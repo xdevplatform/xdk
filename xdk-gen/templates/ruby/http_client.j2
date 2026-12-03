@@ -1,0 +1,123 @@
+# frozen_string_literal: true
+
+require "json"
+require "net/http"
+require "openssl"
+require "uri"
+
+module Xdk
+  # Response wrapper returned by {HttpClient#request}.
+  HttpResponse = Struct.new(:status, :headers, :body, keyword_init: true)
+
+  # Low-level Net::HTTP transport with timeout, User-Agent, and retry handling.
+  class HttpClient
+    RETRYABLE_STATUSES = [429, 500, 502, 503, 504].freeze
+    MAX_RETRY_AFTER = 5.0
+
+    attr_accessor :timeout, :max_retries, :retry_backoff, :http_adapter
+
+    def initialize(timeout: nil, max_retries: 0, retry_backoff: 0.5, http_adapter: nil)
+      @timeout = timeout
+      @max_retries = max_retries.to_i
+      @retry_backoff = retry_backoff.to_f
+      @http_adapter = http_adapter
+    end
+
+    # Execute an HTTP request, rebuilding headers on each attempt via
+    # headers_factory (so OAuth 1.0a nonces and OAuth 2.0 tokens stay fresh).
+    def request(method:, url:, query: nil, headers_factory: nil, headers: {}, body: nil)
+      full_url = append_query(url, query)
+      attempt = 0
+
+      loop do
+        req_headers = headers_factory ? headers_factory.call : headers.dup
+        req_headers = { "User-Agent" => Xdk::USER_AGENT }.merge(req_headers)
+
+        response = dispatch(method: method, url: full_url, headers: req_headers, body: body)
+        if @max_retries > 0 && attempt < @max_retries && RETRYABLE_STATUSES.include?(response.status)
+          delay = compute_delay(response.headers, attempt)
+          attempt += 1
+          sleep(delay) if delay > 0
+          next
+        end
+
+        return response
+      end
+    end
+
+    def append_query(url, query)
+      return url if query.nil? || query.empty?
+
+      qs = URI.encode_www_form(query)
+      return url if qs.empty?
+
+      url.include?("?") ? "#{url}&#{qs}" : "#{url}?#{qs}"
+    end
+
+    private
+
+    def dispatch(method:, url:, headers:, body:)
+      if @http_adapter
+        res = @http_adapter.call(method: method, url: url, headers: headers, body: body, timeout: @timeout)
+        return res if res.is_a?(HttpResponse)
+
+        return HttpResponse.new(
+          status: res[:status] || res["status"],
+          headers: res[:headers] || res["headers"] || {},
+          body: res[:body] || res["body"] || ""
+        )
+      end
+
+      uri = URI.parse(url)
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = uri.scheme == "https"
+      if @timeout
+        http.open_timeout = @timeout
+        http.read_timeout = @timeout
+      end
+
+      req_class = net_http_class(method)
+      request_target = uri.request_uri
+      req = req_class.new(request_target)
+      headers.each { |k, v| req[k] = v.to_s unless v.nil? }
+      req.body = body unless body.nil?
+
+      res = http.request(req)
+      resp_headers = {}
+      res.each_header { |k, v| resp_headers[k.downcase] = v }
+      HttpResponse.new(
+        status: res.code.to_i,
+        headers: resp_headers,
+        body: res.body || "".b
+      )
+    end
+
+    def net_http_class(method)
+      case method.to_s.upcase
+      when "GET" then Net::HTTP::Get
+      when "POST" then Net::HTTP::Post
+      when "PUT" then Net::HTTP::Put
+      when "DELETE" then Net::HTTP::Delete
+      when "PATCH" then Net::HTTP::Patch
+      when "HEAD" then Net::HTTP::Head
+      when "OPTIONS" then Net::HTTP::Options
+      else
+        raise ArgumentError, "Unsupported HTTP method: #{method}"
+      end
+    end
+
+    def compute_delay(headers, attempt)
+      delay = @retry_backoff * (2**attempt)
+      retry_after = headers["retry-after"] || headers["Retry-After"]
+      if retry_after
+        begin
+          parsed = Float(retry_after)
+          delay = [parsed, MAX_RETRY_AFTER].min if parsed >= 0
+        rescue ArgumentError, TypeError
+          # Ignore unparseable Retry-After values
+        end
+      end
+      delay > 0 ? delay : 0.0
+    end
+  end
+end
