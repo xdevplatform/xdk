@@ -1,37 +1,81 @@
 package com.x.xdk.http;
 
 import com.x.xdk.XApiException;
-import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.apache.hc.client5.http.classic.methods.HttpUriRequestBase;
+import org.apache.hc.client5.http.config.ConnectionConfig;
+import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
+import org.apache.hc.core5.http.ClassicHttpResponse;
+import org.apache.hc.core5.http.Header;
+import org.apache.hc.core5.http.HttpEntity;
+import org.apache.hc.core5.http.io.entity.ByteArrayEntity;
+import org.apache.hc.core5.http.io.entity.EntityUtils;
+import org.apache.hc.core5.util.Timeout;
 
 /**
- * Default {@link HttpTransport} backed by {@link HttpURLConnection} (Java 8+).
+ * Default {@link HttpTransport} backed by Apache HttpClient 5 (Java 8+).
  */
-public final class JdkHttpTransport implements HttpTransport {
+public final class JdkHttpTransport implements HttpTransport, Closeable {
     private static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(30);
 
-    private final Duration connectTimeout;
+    private final CloseableHttpClient httpClient;
+    private final boolean ownsClient;
 
     public JdkHttpTransport() {
         this(DEFAULT_CONNECT_TIMEOUT);
     }
 
     public JdkHttpTransport(Duration connectTimeout) {
-        this.connectTimeout =
+        this(createDefaultClient(connectTimeout), true);
+    }
+
+    public JdkHttpTransport(CloseableHttpClient httpClient) {
+        this(httpClient, false);
+    }
+
+    private JdkHttpTransport(CloseableHttpClient httpClient, boolean ownsClient) {
+        this.httpClient = httpClient;
+        this.ownsClient = ownsClient;
+    }
+
+    private static CloseableHttpClient createDefaultClient(Duration connectTimeout) {
+        Duration effective =
                 connectTimeout != null && !connectTimeout.isZero() && !connectTimeout.isNegative()
                         ? connectTimeout
                         : DEFAULT_CONNECT_TIMEOUT;
+        ConnectionConfig connConfig =
+                ConnectionConfig.custom()
+                        .setConnectTimeout(Timeout.of(effective.toMillis(), TimeUnit.MILLISECONDS))
+                        .build();
+        PoolingHttpClientConnectionManager cm =
+                PoolingHttpClientConnectionManagerBuilder.create()
+                        .setDefaultConnectionConfig(connConfig)
+                        .setMaxConnTotal(200)
+                        .setMaxConnPerRoute(50)
+                        .build();
+        return HttpClients.custom()
+                .setConnectionManager(cm)
+                .useSystemProperties()
+                .disableAutomaticRetries()
+                .disableCookieManagement()
+                .build();
     }
 
     @Override
@@ -39,15 +83,13 @@ public final class JdkHttpTransport implements HttpTransport {
         if (Thread.currentThread().isInterrupted()) {
             throw new InterruptedException("HTTP request interrupted before execution");
         }
-        HttpURLConnection conn = openConnection(request, false);
-        try {
-            int status = conn.getResponseCode();
-            Map<String, List<String>> headers = extractHeaders(conn);
-            InputStream stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-            byte[] body = stream != null ? readAllBytes(stream) : new byte[0];
+        HttpUriRequestBase httpRequest = toHttpRequest(request, false);
+        try (ClassicHttpResponse response = httpClient.executeOpen(null, httpRequest, null)) {
+            int status = response.getCode();
+            Map<String, List<String>> headers = extractHeaders(response.getHeaders());
+            HttpEntity entity = response.getEntity();
+            byte[] body = entity != null ? EntityUtils.toByteArray(entity) : new byte[0];
             return new TransportResponse(status, headers, body);
-        } finally {
-            conn.disconnect();
         }
     }
 
@@ -56,14 +98,15 @@ public final class JdkHttpTransport implements HttpTransport {
         if (Thread.currentThread().isInterrupted()) {
             throw new InterruptedException("HTTP stream request interrupted before execution");
         }
-        HttpURLConnection conn = openConnection(request, true);
+        HttpUriRequestBase httpRequest = toHttpRequest(request, true);
+        ClassicHttpResponse response = httpClient.executeOpen(null, httpRequest, null);
         boolean handedOff = false;
         try {
-            int status = conn.getResponseCode();
-            Map<String, List<String>> headers = extractHeaders(conn);
+            int status = response.getCode();
+            Map<String, List<String>> headers = extractHeaders(response.getHeaders());
+            HttpEntity entity = response.getEntity();
             if (status < 200 || status >= 300) {
-                InputStream errStream = conn.getErrorStream();
-                byte[] errBytes = errStream != null ? readAllBytes(errStream) : new byte[0];
+                byte[] errBytes = entity != null ? EntityUtils.toByteArray(entity) : new byte[0];
                 String errText = new String(errBytes, StandardCharsets.UTF_8);
                 throw new XApiException(
                         "HTTP " + status + ": " + errText,
@@ -72,137 +115,95 @@ public final class JdkHttpTransport implements HttpTransport {
                         errText,
                         null);
             }
-            InputStream raw = conn.getInputStream();
-            long expectedLength = conn.getContentLengthLong();
+            if (entity == null) {
+                return null;
+            }
+            InputStream raw = entity.getContent();
             handedOff = true;
-            return new DisconnectingInputStream(raw, conn, expectedLength);
+            return new AbortingInputStream(raw, httpRequest, response);
         } finally {
             if (!handedOff) {
-                conn.disconnect();
+                response.close();
             }
         }
     }
 
-    private HttpURLConnection openConnection(TransportRequest request, boolean streaming)
-            throws IOException {
-        HttpURLConnection conn =
-                (HttpURLConnection) URI.create(request.getUrl()).toURL().openConnection();
-        String method = request.getMethod();
-        conn.setRequestMethod(method);
-        conn.setUseCaches(false);
-        conn.setDoInput(true);
-        conn.setConnectTimeout(toMillis(connectTimeout));
-
-        Duration reqTimeout = request.getTimeout();
-        if (reqTimeout != null && !reqTimeout.isZero() && !reqTimeout.isNegative()) {
-            int timeoutMs = toMillis(reqTimeout);
-            if (timeoutMs < conn.getConnectTimeout()) {
-                conn.setConnectTimeout(timeoutMs);
-            }
-            if (!streaming) {
-                conn.setReadTimeout(timeoutMs);
-            }
+    @Override
+    public void close() throws IOException {
+        if (ownsClient) {
+            httpClient.close();
         }
+    }
 
+    private static HttpUriRequestBase toHttpRequest(TransportRequest request, boolean streaming) {
+        HttpUriRequestBase httpRequest =
+                new HttpUriRequestBase(request.getMethod(), URI.create(request.getUrl()));
+        Duration timeout = request.getTimeout();
+        if (!streaming && timeout != null && !timeout.isZero() && !timeout.isNegative()) {
+            Timeout t = Timeout.of(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
+            httpRequest.setConfig(RequestConfig.custom().setResponseTimeout(t).build());
+        } else if (streaming) {
+            httpRequest.setConfig(
+                    RequestConfig.custom().setResponseTimeout(Timeout.DISABLED).build());
+        }
         for (Map.Entry<String, String> header : request.getHeaders().entrySet()) {
-            conn.setRequestProperty(header.getKey(), header.getValue());
+            httpRequest.addHeader(header.getKey(), header.getValue());
         }
-
         byte[] body = request.getBody();
         if (body != null) {
-            conn.setDoOutput(true);
-            conn.setFixedLengthStreamingMode(body.length);
-            try (OutputStream out = conn.getOutputStream()) {
-                out.write(body);
-            }
-        } else if ("POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method)) {
-            conn.setDoOutput(true);
-            conn.setFixedLengthStreamingMode(0);
-            conn.getOutputStream().close();
+            httpRequest.setEntity(new ByteArrayEntity(body, null));
         }
-        return conn;
+        return httpRequest;
     }
 
-    private static int toMillis(Duration duration) {
-        long ms = duration.toMillis();
-        if (ms <= 0) {
-            return 1;
-        }
-        return ms > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) ms;
-    }
-
-    private static Map<String, List<String>> extractHeaders(HttpURLConnection conn) {
-        Map<String, List<String>> raw = conn.getHeaderFields();
-        if (raw == null || raw.isEmpty()) {
+    private static Map<String, List<String>> extractHeaders(Header[] rawHeaders) {
+        if (rawHeaders == null || rawHeaders.length == 0) {
             return Collections.emptyMap();
         }
         Map<String, List<String>> result = new LinkedHashMap<>();
-        for (Map.Entry<String, List<String>> entry : raw.entrySet()) {
-            if (entry.getKey() != null) {
-                result.put(entry.getKey(), entry.getValue());
+        for (Header header : rawHeaders) {
+            String name = header.getName();
+            if (name == null) {
+                continue;
             }
+            List<String> values = result.get(name);
+            if (values == null) {
+                values = new ArrayList<>();
+                result.put(name, values);
+            }
+            values.add(header.getValue());
         }
         return Collections.unmodifiableMap(result);
     }
 
-    private static byte[] readAllBytes(InputStream stream) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buf = new byte[4096];
-        try (InputStream in = stream) {
-            int n;
-            while ((n = in.read(buf)) != -1) {
-                out.write(buf, 0, n);
-            }
-        }
-        return out.toByteArray();
-    }
+    /**
+     * Stream wrapper whose {@link #close()} aborts the underlying HTTP connection immediately
+     * without waiting on any reader thread blocked in {@code read()}.
+     */
+    private static final class AbortingInputStream extends FilterInputStream {
+        private final HttpUriRequestBase request;
+        private final ClassicHttpResponse response;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
 
-    private static final class DisconnectingInputStream extends FilterInputStream {
-        private final HttpURLConnection conn;
-        private final long expectedLength;
-        private long bytesRead;
-
-        DisconnectingInputStream(InputStream in, HttpURLConnection conn, long expectedLength) {
+        AbortingInputStream(
+                InputStream in, HttpUriRequestBase request, ClassicHttpResponse response) {
             super(in);
-            this.conn = conn;
-            this.expectedLength = expectedLength;
-        }
-
-        @Override
-        public int read() throws IOException {
-            int b = super.read();
-            if (b == -1) {
-                checkComplete();
-            } else {
-                bytesRead++;
-            }
-            return b;
-        }
-
-        @Override
-        public int read(byte[] b, int off, int len) throws IOException {
-            int n = super.read(b, off, len);
-            if (n == -1) {
-                checkComplete();
-            } else if (n > 0) {
-                bytesRead += n;
-            }
-            return n;
-        }
-
-        private void checkComplete() throws IOException {
-            if (expectedLength >= 0 && bytesRead < expectedLength) {
-                throw new IOException(
-                        "Premature EOF: expected " + expectedLength + " bytes, got " + bytesRead);
-            }
+            this.request = request;
+            this.response = response;
         }
 
         @Override
         public void close() throws IOException {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
+            // Cancel the active connection endpoint directly so a blocked read() wakes up
+            // immediately with a SocketException instead of deadlocking on stream monitors.
+            request.abort();
             try {
-                super.close();
-            } finally {
-                conn.disconnect();
+                response.close();
+            } catch (IOException ignored) {
+                // Socket is already closed by abort().
             }
         }
     }
