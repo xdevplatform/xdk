@@ -251,7 +251,7 @@ public final class UseCaseExamples {
                 client.stream()
                         .postsSample(
                                 StreamClient.PostsSampleOptions.builder().streamConfig(streamCfg))) {
-            var it = sample.iterator();
+            java.util.Iterator<Schemas.StreamPostsSampleResponse> it = sample.iterator();
             require(it.hasNext() && it.next() != null, "Sample stream should emit event");
         }
     }

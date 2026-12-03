@@ -5,6 +5,7 @@ import com.x.xdk.XApiException;
 import com.x.xdk.http.HttpTransport;
 import com.x.xdk.http.JdkHttpTransport;
 import java.io.IOException;
+import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -227,6 +228,14 @@ public final class OAuth2Pkce {
         }
     }
 
+    private static String urlEncodeUtf8(String value) {
+        try {
+            return URLEncoder.encode(value, StandardCharsets.UTF_8.name());
+        } catch (UnsupportedEncodingException e) {
+            throw new IllegalStateException("UTF-8 unavailable", e);
+        }
+    }
+
     private static String formEncode(Map<String, String> params) {
         StringBuilder sb = new StringBuilder();
         boolean first = true;
@@ -235,9 +244,9 @@ public final class OAuth2Pkce {
                 sb.append('&');
             }
             first = false;
-            sb.append(URLEncoder.encode(entry.getKey(), StandardCharsets.UTF_8))
+            sb.append(urlEncodeUtf8(entry.getKey()))
                     .append('=')
-                    .append(URLEncoder.encode(entry.getValue(), StandardCharsets.UTF_8));
+                    .append(urlEncodeUtf8(entry.getValue()));
         }
         return sb.toString();
     }

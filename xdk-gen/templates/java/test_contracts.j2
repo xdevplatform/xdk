@@ -137,7 +137,7 @@ public class {{ tag.class_name }}ContractsTest {
 
         {% if contract_test.is_streaming %}
         try (AutoCloseable closeable = (AutoCloseable) result) {
-            var it = ((Iterable<?>) result).iterator();
+            java.util.Iterator<?> it = ((Iterable<?>) result).iterator();
             assertTrue(it.hasNext(), "Expected streaming iterator to yield item");
             Object streamedItem = it.next();
             assertNotNull(streamedItem);

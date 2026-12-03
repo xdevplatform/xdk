@@ -114,6 +114,7 @@ public final class MockXApiServer implements AutoCloseable {
         private final List<byte[]> streamChunks;
         private final boolean dropStreamMidway;
         private final long delayMs;
+        private final long streamStallMs;
 
         private MockResponse(
                 int statusCode,
@@ -121,7 +122,8 @@ public final class MockXApiServer implements AutoCloseable {
                 byte[] body,
                 List<byte[]> streamChunks,
                 boolean dropStreamMidway,
-                long delayMs) {
+                long delayMs,
+                long streamStallMs) {
             this.statusCode = statusCode;
             if (headers != null) {
                 this.headers.putAll(headers);
@@ -130,6 +132,17 @@ public final class MockXApiServer implements AutoCloseable {
             this.streamChunks = streamChunks;
             this.dropStreamMidway = dropStreamMidway;
             this.delayMs = delayMs;
+            this.streamStallMs = streamStallMs;
+        }
+
+        private MockResponse(
+                int statusCode,
+                Map<String, String> headers,
+                byte[] body,
+                List<byte[]> streamChunks,
+                boolean dropStreamMidway,
+                long delayMs) {
+            this(statusCode, headers, body, streamChunks, dropStreamMidway, delayMs, 0L);
         }
 
         public static MockResponse json(int statusCode, String json) {
@@ -167,6 +180,12 @@ public final class MockXApiServer implements AutoCloseable {
             Map<String, String> h = new LinkedHashMap<>();
             h.put("Content-Type", "application/json");
             return new MockResponse(200, h, null, chunks, dropMidway, 0L);
+        }
+
+        public static MockResponse stalledChunkedStream(List<byte[]> chunks, long stallMs) {
+            Map<String, String> h = new LinkedHashMap<>();
+            h.put("Content-Type", "application/json");
+            return new MockResponse(200, h, null, chunks, false, 0L, stallMs);
         }
     }
 
@@ -287,6 +306,13 @@ public final class MockXApiServer implements AutoCloseable {
                     for (byte[] chunk : response.streamChunks) {
                         os.write(chunk);
                         os.flush();
+                    }
+                    if (response.streamStallMs > 0) {
+                        try {
+                            Thread.sleep(response.streamStallMs);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
                     }
                 }
             } else {
@@ -578,22 +604,34 @@ public final class MockXApiServer implements AutoCloseable {
             int eq = pair.indexOf('=');
             if (eq >= 0) {
                 map.put(
-                        URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8),
-                        URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8));
+                        decodeUtf8(pair.substring(0, eq)),
+                        decodeUtf8(pair.substring(eq + 1)));
             }
         }
         return map;
     }
 
+    private static String decodeUtf8(String s) {
+        try {
+            return URLDecoder.decode(s, StandardCharsets.UTF_8.name());
+        } catch (java.io.UnsupportedEncodingException e) {
+            throw new IllegalStateException("UTF-8 unavailable", e);
+        }
+    }
+
     private static String urlDecode(String s) {
-        return URLDecoder.decode(s.replace("+", "%2B"), StandardCharsets.UTF_8);
+        return decodeUtf8(s.replace("+", "%2B"));
     }
 
     private static String percentEncode(String s) {
-        return URLEncoder.encode(s, StandardCharsets.UTF_8)
-                .replace("+", "%20")
-                .replace("*", "%2A")
-                .replace("%7E", "~");
+        try {
+            return URLEncoder.encode(s, StandardCharsets.UTF_8.name())
+                    .replace("+", "%20")
+                    .replace("*", "%2A")
+                    .replace("%7E", "~");
+        } catch (java.io.UnsupportedEncodingException e) {
+            throw new IllegalStateException("UTF-8 unavailable", e);
+        }
     }
 
     private static byte[] readAllBytes(InputStream is) throws IOException {

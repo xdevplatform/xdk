@@ -33,7 +33,7 @@ xdk/
 - Rust toolchain ([rustup](https://rustup.rs/))
 - Python 3.8+ with [uv](https://github.com/astral-sh/uv)
 - Node.js 18+
-- Java 17+ & Maven 3.5+
+- Java 8+ & Maven 3.5+
 - .NET 8 SDK
 
 ### Generate SDKs Locally

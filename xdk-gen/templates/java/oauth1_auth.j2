@@ -1,5 +1,6 @@
 package com.x.xdk.auth;
 
+import java.io.UnsupportedEncodingException;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
@@ -158,9 +159,17 @@ public final class OAuth1 {
             int eq = part.indexOf('=');
             String rawKey = eq >= 0 ? part.substring(0, eq) : part;
             String rawVal = eq >= 0 ? part.substring(eq + 1) : "";
-            String decodedKey = URLDecoder.decode(rawKey, StandardCharsets.UTF_8);
-            String decodedVal = URLDecoder.decode(rawVal, StandardCharsets.UTF_8);
+            String decodedKey = urlDecodeUtf8(rawKey);
+            String decodedVal = urlDecodeUtf8(rawVal);
             target.add(new String[] {percentEncode(decodedKey), percentEncode(decodedVal)});
+        }
+    }
+
+    private static String urlDecodeUtf8(String value) {
+        try {
+            return URLDecoder.decode(value, StandardCharsets.UTF_8.name());
+        } catch (UnsupportedEncodingException e) {
+            throw new IllegalStateException("UTF-8 unavailable", e);
         }
     }
 
@@ -174,10 +183,14 @@ public final class OAuth1 {
         if (value == null) {
             return "";
         }
-        return URLEncoder.encode(value, StandardCharsets.UTF_8)
-                .replace("+", "%20")
-                .replace("*", "%2A")
-                .replace("%7E", "~");
+        try {
+            return URLEncoder.encode(value, StandardCharsets.UTF_8.name())
+                    .replace("+", "%20")
+                    .replace("*", "%2A")
+                    .replace("%7E", "~");
+        } catch (UnsupportedEncodingException e) {
+            throw new IllegalStateException("UTF-8 unavailable", e);
+        }
     }
 
     public static String hmacSha1Base64(String key, String message) {

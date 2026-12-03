@@ -20,7 +20,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 import org.junit.jupiter.api.Test;
@@ -350,5 +353,122 @@ public class XClientLoopbackE2ETest {
                                             JsonNode.class));
             assertNotNull(timedOut.getMessage());
         }
+    }
+
+    @Test
+    void stalledChunkedStreamIdleTimeoutRecoversAndReconnectsOverTcp() {
+        assertTimeoutPreemptively(
+                Duration.ofSeconds(5),
+                () -> {
+                    try (MockXApiServer server = new MockXApiServer()) {
+                        AtomicInteger connections = new AtomicInteger();
+                        server.setResponder(
+                                req -> {
+                                    int conn = connections.incrementAndGet();
+                                    if (conn == 1) {
+                                        // Send one chunked event, then stall the socket far longer than idleTimeout.
+                                        return MockXApiServer.MockResponse.stalledChunkedStream(
+                                                Collections.singletonList(
+                                                        "{\"data\":{\"id\":\"1\",\"text\":\"Before stall\"}}\n"
+                                                                .getBytes(StandardCharsets.UTF_8)),
+                                                30_000L);
+                                    }
+                                    return MockXApiServer.MockResponse.chunkedStream(
+                                            Collections.singletonList(
+                                                    "{\"data\":{\"id\":\"2\",\"text\":\"After idle reconnect\"}}\n"
+                                                            .getBytes(StandardCharsets.UTF_8)),
+                                            false);
+                                });
+
+                        try (XClient client =
+                                XClient.builder()
+                                        .baseUrl(server.getBaseUrl())
+                                        .bearerToken("bearer-idle")
+                                        .build()) {
+                            StreamConfig cfg =
+                                    StreamConfig.builder()
+                                            .maxRetries(2)
+                                            .initialBackoff(Duration.ofMillis(10))
+                                            .maxBackoff(Duration.ofMillis(30))
+                                            .idleTimeout(Duration.ofMillis(200))
+                                            .build();
+
+                            List<String> texts = new ArrayList<>();
+                            try (EventStream<Schemas.StreamPostsResponse> stream =
+                                    client.stream()
+                                            .posts(StreamClient.PostsOptions.builder().streamConfig(cfg))) {
+                                for (Schemas.StreamPostsResponse event : stream) {
+                                    texts.add(event.getData().getText());
+                                    if (texts.size() == 2) {
+                                        break;
+                                    }
+                                }
+                            }
+
+                            assertEquals(
+                                    Arrays.asList("Before stall", "After idle reconnect"), texts);
+                            assertEquals(2, connections.get());
+                        }
+                    }
+                });
+    }
+
+    @Test
+    void stalledChunkedStreamCloseFromAnotherThreadUnblocksReaderOverTcp() throws Exception {
+        assertTimeoutPreemptively(
+                Duration.ofSeconds(5),
+                () -> {
+                    try (MockXApiServer server = new MockXApiServer()) {
+                        server.setResponder(
+                                req ->
+                                        MockXApiServer.MockResponse.stalledChunkedStream(
+                                                Collections.singletonList(
+                                                        "{\"data\":{\"id\":\"10\",\"text\":\"First chunk\"}}\n"
+                                                                .getBytes(StandardCharsets.UTF_8)),
+                                                30_000L));
+
+                        try (XClient client =
+                                XClient.builder()
+                                        .baseUrl(server.getBaseUrl())
+                                        .bearerToken("bearer-close")
+                                        .build()) {
+                            StreamConfig cfg = StreamConfig.builder().maxRetries(0).build();
+                            EventStream<Schemas.StreamPostsResponse> stream =
+                                    client.stream()
+                                            .posts(StreamClient.PostsOptions.builder().streamConfig(cfg));
+
+                            CountDownLatch gotFirst = new CountDownLatch(1);
+                            CountDownLatch readerDone = new CountDownLatch(1);
+                            AtomicReference<Throwable> readerError = new AtomicReference<>();
+
+                            Thread reader =
+                                    new Thread(
+                                            () -> {
+                                                try {
+                                                    for (Schemas.StreamPostsResponse event : stream) {
+                                                        assertEquals("First chunk", event.getData().getText());
+                                                        gotFirst.countDown();
+                                                    }
+                                                } catch (Throwable t) {
+                                                    readerError.set(t);
+                                                } finally {
+                                                    readerDone.countDown();
+                                                }
+                                            },
+                                            "stalled-stream-reader");
+                            reader.setDaemon(true);
+                            reader.start();
+
+                            assertTrue(gotFirst.await(2, TimeUnit.SECONDS), "Should receive first chunk");
+                            // Give the reader thread a moment to block inside the second read().
+                            Thread.sleep(100);
+
+                            // Closing from another thread must return immediately and unblock the reader.
+                            stream.close();
+                            assertTrue(readerDone.await(2, TimeUnit.SECONDS), "Reader should unblock on close()");
+                            assertNull(readerError.get(), "Expected clean exit on close()");
+                        }
+                    }
+                });
     }
 }
