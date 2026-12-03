@@ -138,6 +138,17 @@ jobs:
       - name: Build and Test
         run: cd xdk/java && mvn test -B
 
+      - name: Setup Java 8 (JVM floor)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '8'
+          cache: 'maven'
+          cache-dependency-path: xdk/java/pom.xml
+
+      - name: Build and Test (Java 8)
+        run: cd xdk/java && mvn clean test -B
+
   # ============================================
   # Generate and Test C# SDK
   # ============================================

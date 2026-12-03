@@ -16,10 +16,14 @@ import com.x.xdk.streaming.EventStream;
 import com.x.xdk.streaming.StreamConfig;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,7 +35,8 @@ import java.util.Set;
 public final class XClient implements AutoCloseable {
     public static final String VERSION = "{{ version }}";
     public static final String USER_AGENT = "xdk-java/{{ version }}";
-    private static final Set<Integer> RETRYABLE_STATUSES = Set.of(429, 500, 502, 503, 504);
+    private static final Set<Integer> RETRYABLE_STATUSES =
+            Collections.unmodifiableSet(new HashSet<>(Arrays.asList(429, 500, 502, 503, 504)));
 
     private final String baseUrl;
     private final String bearerToken;
@@ -209,12 +214,19 @@ public final class XClient implements AutoCloseable {
         }
     }
 
+    private static String urlEncodeUtf8(String value) {
+        try {
+            return URLEncoder.encode(value, StandardCharsets.UTF_8.name());
+        } catch (UnsupportedEncodingException e) {
+            throw new IllegalStateException("UTF-8 unavailable", e);
+        }
+    }
+
     public static String encodePathSegment(Object value) {
         if (value == null) {
             return "";
         }
-        return URLEncoder.encode(String.valueOf(value), StandardCharsets.UTF_8)
-                .replace("+", "%20");
+        return urlEncodeUtf8(String.valueOf(value)).replace("+", "%20");
     }
 
     public static void addQueryParam(Map<String, String> query, String name, Object value) {
@@ -258,13 +270,9 @@ public final class XClient implements AutoCloseable {
                 }
                 sb.append(first ? '?' : '&');
                 first = false;
-                sb.append(
-                                URLEncoder.encode(entry.getKey(), StandardCharsets.UTF_8)
-                                        .replace("+", "%20"))
+                sb.append(urlEncodeUtf8(entry.getKey()).replace("+", "%20"))
                         .append('=')
-                        .append(
-                                URLEncoder.encode(entry.getValue(), StandardCharsets.UTF_8)
-                                        .replace("+", "%20"));
+                        .append(urlEncodeUtf8(entry.getValue()).replace("+", "%20"));
             }
         }
         return sb.toString();

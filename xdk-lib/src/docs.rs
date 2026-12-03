@@ -106,7 +106,7 @@ impl SdkDocLang {
         match self {
             Self::Python => "Python 3.8+",
             Self::TypeScript => "Node.js 18+ (ESM & CommonJS)",
-            Self::Java => "Java 17+",
+            Self::Java => "Java 8+",
             Self::CSharp => ".NET 8.0+",
         }
     }

@@ -578,22 +578,34 @@ public final class MockXApiServer implements AutoCloseable {
             int eq = pair.indexOf('=');
             if (eq >= 0) {
                 map.put(
-                        URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8),
-                        URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8));
+                        decodeUtf8(pair.substring(0, eq)),
+                        decodeUtf8(pair.substring(eq + 1)));
             }
         }
         return map;
     }
 
+    private static String decodeUtf8(String s) {
+        try {
+            return URLDecoder.decode(s, StandardCharsets.UTF_8.name());
+        } catch (java.io.UnsupportedEncodingException e) {
+            throw new IllegalStateException("UTF-8 unavailable", e);
+        }
+    }
+
     private static String urlDecode(String s) {
-        return URLDecoder.decode(s.replace("+", "%2B"), StandardCharsets.UTF_8);
+        return decodeUtf8(s.replace("+", "%2B"));
     }
 
     private static String percentEncode(String s) {
-        return URLEncoder.encode(s, StandardCharsets.UTF_8)
-                .replace("+", "%20")
-                .replace("*", "%2A")
-                .replace("%7E", "~");
+        try {
+            return URLEncoder.encode(s, StandardCharsets.UTF_8.name())
+                    .replace("+", "%20")
+                    .replace("*", "%2A")
+                    .replace("%7E", "~");
+        } catch (java.io.UnsupportedEncodingException e) {
+            throw new IllegalStateException("UTF-8 unavailable", e);
+        }
     }
 
     private static byte[] readAllBytes(InputStream is) throws IOException {

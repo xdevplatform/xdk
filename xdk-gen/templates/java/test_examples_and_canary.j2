@@ -7,11 +7,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.x.xdk.auth.OAuth1;
 import com.x.xdk.canary.XdkCanaryApp;
 import com.x.xdk.examples.UseCaseExamples;
+import com.x.xdk.http.HttpTransport;
+import com.x.xdk.http.JdkHttpTransport;
 import com.x.xdk.testing.MockXApiServer;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Collections;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -54,40 +55,48 @@ public class UseCaseExamplesAndCanaryTest {
             assertEquals(0, snap.probesFailed);
             assertTrue(snap.probesPassed >= 15);
 
-            HttpClient http = HttpClient.newHttpClient();
+            JdkHttpTransport http = new JdkHttpTransport();
             ObjectMapper mapper = new ObjectMapper();
 
-            HttpResponse<String> health =
+            HttpTransport.TransportResponse health =
                     http.send(
-                            HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/health"))
-                                    .GET()
-                                    .build(),
-                            HttpResponse.BodyHandlers.ofString());
-            assertEquals(200, health.statusCode());
-            JsonNode healthJson = mapper.readTree(health.body());
+                            new HttpTransport.TransportRequest(
+                                    "GET",
+                                    "http://127.0.0.1:" + port + "/health",
+                                    Collections.<String, String>emptyMap(),
+                                    null,
+                                    Duration.ofSeconds(10)));
+            assertEquals(200, health.getStatusCode());
+            JsonNode healthJson =
+                    mapper.readTree(new String(health.getBody(), StandardCharsets.UTF_8));
             assertTrue(healthJson.get("healthy").asBoolean());
 
-            HttpResponse<String> status =
+            HttpTransport.TransportResponse status =
                     http.send(
-                            HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/status"))
-                                    .GET()
-                                    .build(),
-                            HttpResponse.BodyHandlers.ofString());
-            assertEquals(200, status.statusCode());
-            JsonNode statusJson = mapper.readTree(status.body());
+                            new HttpTransport.TransportRequest(
+                                    "GET",
+                                    "http://127.0.0.1:" + port + "/status",
+                                    Collections.<String, String>emptyMap(),
+                                    null,
+                                    Duration.ofSeconds(10)));
+            assertEquals(200, status.getStatusCode());
+            JsonNode statusJson =
+                    mapper.readTree(new String(status.getBody(), StandardCharsets.UTF_8));
             assertEquals("java", statusJson.get("sdk").asText());
             assertEquals(1, statusJson.get("totalCycles").asInt());
 
-            HttpResponse<String> metrics =
+            HttpTransport.TransportResponse metrics =
                     http.send(
-                            HttpRequest.newBuilder(
-                                            URI.create("http://127.0.0.1:" + port + "/metrics"))
-                                    .GET()
-                                    .build(),
-                            HttpResponse.BodyHandlers.ofString());
-            assertEquals(200, metrics.statusCode());
-            assertTrue(metrics.body().contains("xdk_canary_healthy{sdk=\"java\"} 1"));
-            assertTrue(metrics.body().contains("xdk_canary_probe_duration_ms{sdk=\"java\""));
+                            new HttpTransport.TransportRequest(
+                                    "GET",
+                                    "http://127.0.0.1:" + port + "/metrics",
+                                    Collections.<String, String>emptyMap(),
+                                    null,
+                                    Duration.ofSeconds(10)));
+            assertEquals(200, metrics.getStatusCode());
+            String metricsBody = new String(metrics.getBody(), StandardCharsets.UTF_8);
+            assertTrue(metricsBody.contains("xdk_canary_healthy{sdk=\"java\"} 1"));
+            assertTrue(metricsBody.contains("xdk_canary_probe_duration_ms{sdk=\"java\""));
         }
     }
 }
