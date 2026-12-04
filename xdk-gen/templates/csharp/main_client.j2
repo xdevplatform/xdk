@@ -191,7 +191,7 @@ public sealed class XClient : IDisposable
             Timeout,
             cancellationToken).ConfigureAwait(false);
 
-        var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        var bytes = await ReadContentBytesAsync(response, cancellationToken).ConfigureAwait(false);
         if (bytes.Length == 0)
         {
             return JsonSerializer.Deserialize<T>("{}", JsonOptions)!;
@@ -221,7 +221,7 @@ public sealed class XClient : IDisposable
             Timeout,
             cancellationToken).ConfigureAwait(false);
 
-        return await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        return await ReadContentBytesAsync(response, cancellationToken).ConfigureAwait(false);
     }
 
     public EventStream<T> OpenStream<T>(
@@ -251,7 +251,7 @@ public sealed class XClient : IDisposable
                     allowRetry: false).ConfigureAwait(false);
                 try
                 {
-                    return await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                    return await ReadContentStreamAsync(response, ct).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -324,7 +324,7 @@ public sealed class XClient : IDisposable
                     continue;
                 }
 
-                var rawText = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                var rawText = await ReadContentStringAsync(response, cancellationToken).ConfigureAwait(false);
                 var headersDict = response.Headers
                     .Concat(response.Content.Headers)
                     .ToDictionary(h => h.Key, h => h.Value, StringComparer.OrdinalIgnoreCase);
@@ -554,6 +554,51 @@ public sealed class XClient : IDisposable
             if (schemes.Contains("UserToken") && hasOAuth1) return "oauth1";
         }
         return null;
+    }
+
+    private static async Task<byte[]> ReadContentBytesAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken)
+    {
+#if NETSTANDARD2_0
+        using (cancellationToken.Register(() => { try { response.Dispose(); } catch { } }))
+        {
+            var bytes = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return bytes;
+        }
+#else
+        return await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+#endif
+    }
+
+    private static async Task<string> ReadContentStringAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken)
+    {
+#if NETSTANDARD2_0
+        using (cancellationToken.Register(() => { try { response.Dispose(); } catch { } }))
+        {
+            var text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return text;
+        }
+#else
+        return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+#endif
+    }
+
+    private static async Task<Stream> ReadContentStreamAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken)
+    {
+#if NETSTANDARD2_0
+        var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        return stream;
+#else
+        return await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+#endif
     }
 
     public void Dispose()

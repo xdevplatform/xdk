@@ -174,7 +174,207 @@ jobs:
         run: cargo run -- csharp --latest true
 
       - name: Build and Test
-        run: cd xdk/csharp && dotnet build --nologo -warnaserror && dotnet test --no-build --nologo
+        run: |
+          cd xdk/csharp
+          dotnet build --nologo -warnaserror
+          dotnet test --no-build --nologo
+          dotnet pack src/Xdk/Xdk.csproj -c Release --nologo -o /tmp/xdk-nupkg
+          pkg="$(ls /tmp/xdk-nupkg/XDevPlatform.Xdk.*.nupkg)"
+          contents="$(unzip -Z1 "$pkg")"
+          for entry in lib/net8.0/Xdk.dll lib/netstandard2.0/Xdk.dll; do
+            grep -qx "$entry" <<<"$contents" || { echo "Missing $entry in $pkg"; exit 1; }
+          done
+          rm -rf /tmp/xdk-nupkg
+
+  csharp-net472:
+    name: C# SDK (.NET Framework 4.7.2 on Windows)
+    needs: generator
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Generate C# SDK
+        run: cargo run -- csharp --latest true
+
+      - name: Pack XDevPlatform.Xdk and run net472 runtime smoke tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet build xdk\csharp\src\Xdk\Xdk.csproj -c Release --nologo -warnaserror
+          $nupkgDir = Join-Path $env:RUNNER_TEMP "xdk-nupkg"
+          dotnet pack xdk\csharp\src\Xdk\Xdk.csproj -c Release --no-build --nologo -o $nupkgDir
+
+          [xml]$csprojXml = Get-Content "xdk\csharp\src\Xdk\Xdk.csproj"
+          $version = ($csprojXml.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1).Trim()
+
+          $smoke = Join-Path $env:RUNNER_TEMP "xdk-net472-smoke"
+          New-Item -ItemType Directory -Force $smoke | Out-Null
+          @"
+          <configuration>
+            <packageSources>
+              <add key="local" value="$nupkgDir" />
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          "@ | Set-Content "$smoke\NuGet.Config"
+          @"
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net472</TargetFramework>
+              <LangVersion>latest</LangVersion>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="XDevPlatform.Xdk" Version="$version" />
+              <Reference Include="System.Net.Http" />
+            </ItemGroup>
+          </Project>
+          "@ | Set-Content "$smoke\Smoke.csproj"
+          @'
+          using System;
+          using System.Collections.Generic;
+          using System.Net;
+          using System.Net.Http;
+          using System.Net.Sockets;
+          using System.Text;
+          using System.Text.Json;
+          using System.Threading;
+          using System.Threading.Tasks;
+          using Xdk;
+          using Xdk.Auth;
+          using Xdk.Streaming;
+
+          class Program
+          {
+              static int Main()
+              {
+                  RunAsync().GetAwaiter().GetResult();
+                  Console.WriteLine("XDevPlatform.Xdk net472 smoke passed");
+                  return 0;
+              }
+
+              static async Task RunAsync()
+              {
+                  // 1. OAuth 1.0a signing & OAuth 2.0 PKCE
+                  var oauth1 = new OAuth1("key", "secret", "oob", "tok", "toksec");
+                  var header = oauth1.BuildRequestHeader("POST", "https://api.x.com/2/tweets?expansions=author_id", "a=1&b=2");
+                  if (!header.StartsWith("OAuth ", StringComparison.Ordinal) || !header.Contains("oauth_signature="))
+                      throw new Exception("OAuth1 header invalid: " + header);
+
+                  var verifier = OAuth2Pkce.GenerateCodeVerifier(64);
+                  var challenge = OAuth2Pkce.GenerateCodeChallenge(verifier);
+                  if (verifier.Length != 64 || string.IsNullOrEmpty(challenge))
+                      throw new Exception("OAuth2 PKCE invalid");
+
+                  // 2. HTTP GET, Paginator, and EventStream (keep-alive + idle timeout) against local TcpListener
+                  var listener = new TcpListener(IPAddress.Loopback, 0);
+                  listener.Start();
+                  var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                  var cts = new CancellationTokenSource();
+                  var serverTask = Task.Run(async () =>
+                  {
+                      var streamCalls = 0;
+                      while (!cts.IsCancellationRequested)
+                      {
+                          TcpClient tcp;
+                          try { tcp = await listener.AcceptTcpClientAsync(); }
+                          catch { break; }
+                          _ = Task.Run(async () =>
+                          {
+                              using (tcp)
+                              {
+                                  var s = tcp.GetStream();
+                                  var buf = new byte[4096];
+                                  var n = await s.ReadAsync(buf, 0, buf.Length);
+                                  var req = Encoding.ASCII.GetString(buf, 0, n);
+                                  if (req.StartsWith("GET /2/users/by/username/x ", StringComparison.Ordinal))
+                                  {
+                                      var body = "{\"data\":{\"id\":\"42\",\"name\":\"X\",\"username\":\"x\"}}";
+                                      var resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.Length + "\r\nConnection: close\r\n\r\n" + body;
+                                      var bytes = Encoding.UTF8.GetBytes(resp);
+                                      await s.WriteAsync(bytes, 0, bytes.Length);
+                                  }
+                                  else if (req.StartsWith("GET /2/tweets/search/stream", StringComparison.Ordinal))
+                                  {
+                                      var call = Interlocked.Increment(ref streamCalls);
+                                      var head = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
+                                      await s.WriteAsync(head, 0, head.Length);
+                                      if (call == 1)
+                                      {
+                                          var line = Encoding.UTF8.GetBytes("\r\n{\"data\":{\"id\":\"1\",\"text\":\"hi\"}}\r\n");
+                                          await s.WriteAsync(line, 0, line.Length);
+                                          await s.FlushAsync();
+                                          await Task.Delay(5000, cts.Token);
+                                      }
+                                  }
+                              }
+                          });
+                      }
+                  });
+
+                  try
+                  {
+                      using (var client = new XClient(new XClientOptions { BaseUrl = "http://127.0.0.1:" + port, BearerToken = "test" }))
+                      {
+                          var user = await client.Users.GetByUsernameAsync("x");
+                          if (user.Data?.Id != "42")
+                              throw new Exception("Unexpected user id: " + user.Data?.Id);
+
+                          var keepAlives = 0;
+                          var received = new List<string>();
+                          var timedOut = false;
+                          using (var stream = client.OpenStream<JsonElement>(
+                              HttpMethod.Get,
+                              "/2/tweets/search/stream",
+                              null,
+                              null,
+                              null,
+                              new[] { "BearerToken" },
+                              new StreamOptions
+                              {
+                                  MaxRetries = 0,
+                                  IdleTimeout = TimeSpan.FromMilliseconds(400),
+                                  OnKeepAlive = () => Interlocked.Increment(ref keepAlives),
+                              }))
+                          {
+                              try
+                              {
+                                  await foreach (var item in stream)
+                                      received.Add(item.GetProperty("data").GetProperty("id").GetString());
+                              }
+                              catch (StreamIdleTimeoutException)
+                              {
+                                  timedOut = true;
+                              }
+                          }
+                          if (keepAlives < 1 || received.Count != 1 || received[0] != "1" || !timedOut)
+                              throw new Exception($"Stream check failed: keepAlives={keepAlives}, received={received.Count}, timedOut={timedOut}");
+                      }
+                  }
+                  finally
+                  {
+                      cts.Cancel();
+                      listener.Stop();
+                  }
+              }
+          }
+          '@ | Set-Content "$smoke\Program.cs"
+
+          $outDir = Join-Path $env:RUNNER_TEMP "xdk-net472-out"
+          dotnet build "$smoke\Smoke.csproj" -c Release -o $outDir --nologo -warnaserror
+          & "$outDir\Smoke.exe"
 
   # ============================================
   # Generate and Test Ruby SDK
