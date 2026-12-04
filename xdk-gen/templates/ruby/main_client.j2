@@ -8,7 +8,7 @@ module Xdk
   class Client
     WRITE_METHODS = %w[POST PUT DELETE PATCH].freeze
 
-    attr_reader :base_url, :bearer_token, :oauth2_auth, :auth, :http_client
+    attr_reader :base_url, :bearer_token, :oauth2_auth, :auth, :http_client, :api_minor_version
     {% for tag in tags %}
     attr_reader :{{ tag.property_name | rb_ident }}
     {% endfor %}
@@ -28,11 +28,13 @@ module Xdk
       timeout: nil,
       max_retries: 0,
       retry_backoff: 0.5,
+      api_minor_version: nil,
       http_adapter: nil
     )
       @base_url = base_url.chomp("/")
       @bearer_token = bearer_token
       @auth = auth
+      @api_minor_version = api_minor_version.nil? ? nil : api_minor_version.to_s
       @http_client = HttpClient.new(
         timeout: timeout,
         max_retries: max_retries,
@@ -165,6 +167,10 @@ module Xdk
     # Build fresh request headers (including Authorization) for one attempt.
     def build_auth_headers(selected_auth, http_method:, url:, query:, base_headers:)
       headers = base_headers.dup
+      if @api_minor_version && !@api_minor_version.empty? &&
+         headers.keys.none? { |k| k.to_s.casecmp?("x-api-minor-version") }
+        headers["x-api-minor-version"] = @api_minor_version
+      end
       case selected_auth
       when :oauth1
         full_url = @http_client.append_query(url, query)

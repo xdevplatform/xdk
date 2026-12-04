@@ -136,6 +136,66 @@ class CoreTest < Minitest::Test
     assert_includes err.message, "abc123def4567890"
   end
 
+  def test_api_error_parses_structured_rfc7807_fields_and_minor_version_header
+    cases = [
+      {
+        status: 403,
+        headers: { "x-request-id" => "0123456789abcdef", "api-version" => "2.174" },
+        body: '{"type":"https://api.x.com/2/problems/missing-scopes","title":"Forbidden","detail":"Missing scopes","missing_scopes":["tweet.write","users.read"]}'
+      },
+      {
+        status: 403,
+        headers: { "x-request-id" => "fedcba9876543210" },
+        body: '{"type":"https://api.x.com/2/problems/unsupported-authentication","title":"Unsupported Authentication","provided_auth_type":"OAuth2AppOnly","supported_auth_types":["OAuth2UserContext","OAuth1UserContext"]}'
+      },
+      {
+        status: 429,
+        headers: { "x-request-id" => "1111222233334444" },
+        body: '{"type":"https://api.x.com/2/problems/usage-capped","title":"UsageCapExceeded","used":1000,"cap":1000,"limit_scope":"app","limit_window":"15m","limit":450,"remaining":0,"reset":1764800000,"retry_after":60}'
+      },
+      {
+        status: 402,
+        headers: { "x-request-id" => "aaaa5555bbbb6666" },
+        body: '{"type":"https://api.x.com/2/problems/credits-depleted","title":"CreditsDepleted","billing_url":"https://console.x.com"}'
+      }
+    ]
+    idx = 0
+    adapter = MockHttpAdapter.new do
+      c = cases[idx]
+      idx += 1
+      Xdk::HttpResponse.new(status: c[:status], headers: c[:headers], body: c[:body])
+    end
+    client = Xdk::Client.new(
+      base_url: "https://api.example.com",
+      bearer_token: "bt",
+      api_minor_version: 174,
+      http_adapter: adapter
+    )
+
+    err_scopes = assert_raises(Xdk::ApiError) { client.execute_request(method: "POST", path: "/2/tweets", schemes: ["BearerToken"]) }
+    assert_equal "174", adapter.requests[0][:headers]["x-api-minor-version"]
+    assert_equal "2.174", err_scopes.api_version
+    assert_equal "https://api.x.com/2/problems/missing-scopes", err_scopes.error_type
+    assert_equal %w[tweet.write users.read], err_scopes.missing_scopes
+
+    err_auth = assert_raises(Xdk::ApiError) { client.execute_request(method: "POST", path: "/2/tweets", schemes: ["BearerToken"]) }
+    assert_equal "OAuth2AppOnly", err_auth.provided_auth_type
+    assert_equal %w[OAuth2UserContext OAuth1UserContext], err_auth.supported_auth_types
+
+    err_cap = assert_raises(Xdk::ApiError) { client.execute_request(method: "GET", path: "/2/tweets", schemes: ["BearerToken"]) }
+    assert_equal 1000, err_cap.used
+    assert_equal 1000, err_cap.cap
+    assert_equal "app", err_cap.limit_scope
+    assert_equal "15m", err_cap.limit_window
+    assert_equal 450, err_cap.limit
+    assert_equal 0, err_cap.remaining
+    assert_equal 1764800000, err_cap.reset
+    assert_equal 60.0, err_cap.retry_after
+
+    err_credits = assert_raises(Xdk::ApiError) { client.execute_request(method: "GET", path: "/2/tweets", schemes: ["BearerToken"]) }
+    assert_equal "https://console.x.com", err_credits.billing_url
+  end
+
   def test_paginator_stops_when_token_absent_or_repeated
     pages = [
       { "data" => [1, 2], "meta" => { "next_token" => "t2" } },

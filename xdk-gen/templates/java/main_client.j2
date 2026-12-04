@@ -70,6 +70,9 @@ public final class XClient implements AutoCloseable {
         this.defaultHeaders = new LinkedHashMap<>();
         this.defaultHeaders.put("User-Agent", USER_AGENT);
         this.defaultHeaders.put("Accept", "application/json");
+        if (cfg.getApiMinorVersion() != null && !cfg.getApiMinorVersion().isEmpty()) {
+            this.defaultHeaders.put("x-api-minor-version", cfg.getApiMinorVersion());
+        }
         this.defaultHeaders.putAll(cfg.getHeaders());
         this.timeout = cfg.getTimeout();
         this.retry = cfg.isRetry();
@@ -140,6 +143,16 @@ public final class XClient implements AutoCloseable {
 
         public Builder maxRetries(int maxRetries) {
             configBuilder.maxRetries(maxRetries);
+            return this;
+        }
+
+        public Builder apiMinorVersion(int apiMinorVersion) {
+            configBuilder.apiMinorVersion(apiMinorVersion);
+            return this;
+        }
+
+        public Builder apiMinorVersion(String apiMinorVersion) {
+            configBuilder.apiMinorVersion(apiMinorVersion);
             return this;
         }
 
@@ -424,9 +437,9 @@ public final class XClient implements AutoCloseable {
         long delayMs = Math.min(2000L, (long) (100L * Math.pow(2, attempt)));
         if (retryAfterHeader != null) {
             try {
-                long seconds = Long.parseLong(retryAfterHeader.trim());
-                if (seconds >= 0) {
-                    delayMs = Math.min(5000L, seconds * 1000L);
+                double seconds = Double.parseDouble(retryAfterHeader.trim());
+                if (!Double.isNaN(seconds) && !Double.isInfinite(seconds) && seconds >= 0.0) {
+                    delayMs = Math.min(5000L, (long) (seconds * 1000.0));
                 }
             } catch (NumberFormatException ignored) {
             }

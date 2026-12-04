@@ -309,6 +309,106 @@ class TestClientLoopbackE2E:
             with pytest.raises(requests.Timeout):
                 fast_timeout_client.users.get_by_username("SlowUser")
 
+    def test_structured_api_error_fields_and_minor_version_header(self) -> None:
+        from xdk import ApiError
+
+        seen_minor_headers: list[str | None] = []
+        with MockXApiServer() as server:
+            def responder(req: RecordedRequest) -> MockResponse | None:
+                seen_minor_headers.append(req.headers.get("x-api-minor-version"))
+                if req.path == "/2/users/by/username/MissingScopeUser":
+                    return MockResponse.json(
+                        403,
+                        {
+                            "type": "https://api.x.com/2/problems/missing-scopes",
+                            "title": "Forbidden",
+                            "detail": "Missing required OAuth2 scopes",
+                            "missing_scopes": ["tweet.write", "users.read"],
+                        },
+                        extra_headers={
+                            "x-request-id": "0123456789abcdef",
+                            "api-version": "2.174",
+                        },
+                    )
+                if req.path == "/2/users/by/username/WrongAuthUser":
+                    return MockResponse.json(
+                        403,
+                        {
+                            "type": "https://api.x.com/2/problems/unsupported-authentication",
+                            "title": "Unsupported Authentication",
+                            "provided_auth_type": "OAuth2AppOnly",
+                            "supported_auth_types": ["OAuth2UserContext", "OAuth1UserContext"],
+                        },
+                        extra_headers={"x-request-id": "fedcba9876543210"},
+                    )
+                if req.path == "/2/users/by/username/CappedUser":
+                    return MockResponse.json(
+                        429,
+                        {
+                            "type": "https://api.x.com/2/problems/usage-capped",
+                            "title": "UsageCapExceeded",
+                            "used": 1000,
+                            "cap": 1000,
+                            "limit_scope": "app",
+                            "limit_window": "15m",
+                            "limit": 450,
+                            "remaining": 0,
+                            "reset": 1764800000,
+                            "retry_after": 60,
+                        },
+                        extra_headers={"x-request-id": "1111222233334444"},
+                    )
+                if req.path == "/2/users/by/username/CreditsUser":
+                    return MockResponse.json(
+                        402,
+                        {
+                            "type": "https://api.x.com/2/problems/credits-depleted",
+                            "title": "CreditsDepleted",
+                            "billing_url": "https://console.x.com",
+                        },
+                        extra_headers={"x-request-id": "aaaa5555bbbb6666"},
+                    )
+                return None
+
+            server.set_responder(responder)
+            client = Client(
+                base_url=server.base_url,
+                bearer_token="test-bearer",
+                api_minor_version=174,
+            )
+
+            with pytest.raises(ApiError) as e_scopes:
+                client.users.get_by_username("MissingScopeUser")
+            assert isinstance(e_scopes.value, requests.HTTPError)
+            assert e_scopes.value.status_code == 403
+            assert e_scopes.value.request_id == "0123456789abcdef"
+            assert e_scopes.value.api_version == "2.174"
+            assert e_scopes.value.error_type == "https://api.x.com/2/problems/missing-scopes"
+            assert e_scopes.value.missing_scopes == ["tweet.write", "users.read"]
+            assert "0123456789abcdef" in str(e_scopes.value)
+
+            with pytest.raises(ApiError) as e_auth:
+                client.users.get_by_username("WrongAuthUser")
+            assert e_auth.value.provided_auth_type == "OAuth2AppOnly"
+            assert e_auth.value.supported_auth_types == ["OAuth2UserContext", "OAuth1UserContext"]
+
+            with pytest.raises(ApiError) as e_cap:
+                client.users.get_by_username("CappedUser")
+            assert e_cap.value.used == 1000
+            assert e_cap.value.cap == 1000
+            assert e_cap.value.limit_scope == "app"
+            assert e_cap.value.limit_window == "15m"
+            assert e_cap.value.limit == 450
+            assert e_cap.value.remaining == 0
+            assert e_cap.value.reset == 1764800000
+            assert e_cap.value.retry_after == 60.0
+
+            with pytest.raises(ApiError) as e_credits:
+                client.users.get_by_username("CreditsUser")
+            assert e_credits.value.billing_url == "https://console.x.com"
+
+            assert seen_minor_headers == ["174", "174", "174", "174"]
+
     def test_write_auth_priority_prefers_user_token_over_bearer_on_multi_scheme_endpoints(
         self,
     ) -> None:

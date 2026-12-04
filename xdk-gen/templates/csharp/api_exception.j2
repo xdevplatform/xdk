@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
 using System.Net;
 using System.Text.Json;
 
@@ -15,6 +17,23 @@ public class XApiException : Exception
     public IReadOnlyDictionary<string, IEnumerable<string>> Headers { get; }
     public string? RawBody { get; }
     public JsonElement? ErrorData { get; }
+    public string? RequestId { get; }
+    public double? RetryAfter { get; }
+    public string? ApiVersion { get; }
+    public string? ErrorType { get; }
+    public string? Title { get; }
+    public string? Detail { get; }
+    public IReadOnlyList<string> MissingScopes { get; }
+    public string? ProvidedAuthType { get; }
+    public IReadOnlyList<string> SupportedAuthTypes { get; }
+    public long? Used { get; }
+    public long? Cap { get; }
+    public string? BillingUrl { get; }
+    public string? LimitScope { get; }
+    public string? LimitWindow { get; }
+    public long? Limit { get; }
+    public long? Remaining { get; }
+    public long? Reset { get; }
 
     public XApiException(
         string message,
@@ -23,11 +42,144 @@ public class XApiException : Exception
         string? rawBody = null,
         JsonElement? errorData = null,
         Exception? innerException = null)
-        : base(message, innerException)
+        : base(FormatMessage(message, FirstHeader(headers, "x-request-id")), innerException)
     {
         StatusCode = statusCode;
         Headers = headers ?? new Dictionary<string, IEnumerable<string>>();
         RawBody = rawBody;
         ErrorData = errorData;
+        RequestId = FirstHeader(Headers, "x-request-id");
+        ApiVersion = FirstHeader(Headers, "api-version");
+        var headerRetryAfter = ParseDouble(FirstHeader(Headers, "retry-after"));
+
+        ErrorType = GetStringField(errorData, "type");
+        Title = GetStringField(errorData, "title");
+        Detail = GetStringField(errorData, "detail");
+        MissingScopes = GetStringListField(errorData, "missing_scopes");
+        ProvidedAuthType = GetStringField(errorData, "provided_auth_type");
+        SupportedAuthTypes = GetStringListField(errorData, "supported_auth_types");
+        Used = GetLongField(errorData, "used");
+        Cap = GetLongField(errorData, "cap");
+        BillingUrl = GetStringField(errorData, "billing_url");
+        LimitScope = GetStringField(errorData, "limit_scope");
+        LimitWindow = GetStringField(errorData, "limit_window");
+        Limit = GetLongField(errorData, "limit");
+        Remaining = GetLongField(errorData, "remaining");
+        Reset = GetLongField(errorData, "reset");
+        RetryAfter = headerRetryAfter ?? GetDoubleField(errorData, "retry_after");
+    }
+
+    private static string FormatMessage(string message, string? requestId)
+    {
+        if (string.IsNullOrEmpty(requestId) || message.IndexOf(requestId!, StringComparison.Ordinal) >= 0)
+        {
+            return message;
+        }
+        return $"{message} (x-request-id: {requestId})";
+    }
+
+    private static string? FirstHeader(
+        IReadOnlyDictionary<string, IEnumerable<string>>? headers,
+        string name)
+    {
+        if (headers == null)
+        {
+            return null;
+        }
+        foreach (var kv in headers)
+        {
+            if (string.Equals(kv.Key, name, StringComparison.OrdinalIgnoreCase))
+            {
+                var first = kv.Value?.FirstOrDefault(v => !string.IsNullOrEmpty(v));
+                if (!string.IsNullOrEmpty(first))
+                {
+                    return first;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static string? GetStringField(JsonElement? data, string name)
+    {
+        if (data is { ValueKind: JsonValueKind.Object } obj
+            && obj.TryGetProperty(name, out var prop)
+            && prop.ValueKind == JsonValueKind.String)
+        {
+            var s = prop.GetString();
+            return string.IsNullOrEmpty(s) ? null : s;
+        }
+        return null;
+    }
+
+    private static IReadOnlyList<string> GetStringListField(JsonElement? data, string name)
+    {
+        if (data is { ValueKind: JsonValueKind.Object } obj
+            && obj.TryGetProperty(name, out var prop)
+            && prop.ValueKind == JsonValueKind.Array)
+        {
+            var items = new List<string>();
+            foreach (var item in prop.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String)
+                {
+                    var s = item.GetString();
+                    if (s != null)
+                    {
+                        items.Add(s);
+                    }
+                }
+            }
+            return items;
+        }
+        return Array.Empty<string>();
+    }
+
+    private static long? GetLongField(JsonElement? data, string name)
+    {
+        if (data is { ValueKind: JsonValueKind.Object } obj
+            && obj.TryGetProperty(name, out var prop))
+        {
+            if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt64(out var n))
+            {
+                return n;
+            }
+            if (prop.ValueKind == JsonValueKind.String
+                && long.TryParse(prop.GetString()?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+            {
+                return parsed;
+            }
+        }
+        return null;
+    }
+
+    private static double? GetDoubleField(JsonElement? data, string name)
+    {
+        if (data is { ValueKind: JsonValueKind.Object } obj
+            && obj.TryGetProperty(name, out var prop))
+        {
+            if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDouble(out var d) && !double.IsNaN(d) && !double.IsInfinity(d))
+            {
+                return d;
+            }
+            if (prop.ValueKind == JsonValueKind.String)
+            {
+                return ParseDouble(prop.GetString());
+            }
+        }
+        return null;
+    }
+
+    private static double? ParseDouble(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+        return double.TryParse(raw!.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d)
+            && !double.IsNaN(d)
+            && !double.IsInfinity(d)
+            ? d
+            : null;
     }
 }

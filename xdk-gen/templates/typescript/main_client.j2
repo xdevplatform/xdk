@@ -42,6 +42,8 @@ export interface ClientConfig {
   retry?: boolean;
   /** Maximum number of retry attempts */
   maxRetries?: number;
+  /** Optional X API minor version to send via the `x-api-minor-version` header */
+  apiMinorVersion?: number | string;
 }
 
 /**
@@ -52,14 +54,82 @@ export class ApiError extends Error {
   public readonly statusText: string;
   public readonly headers: Headers;
   public readonly data?: any;
+  public readonly requestId?: string;
+  public readonly retryAfter?: number;
+  public readonly apiVersion?: string;
+  public readonly errorType?: string;
+  public readonly title?: string;
+  public readonly detail?: string;
+  public readonly missingScopes: string[];
+  public readonly providedAuthType?: string;
+  public readonly supportedAuthTypes: string[];
+  public readonly used?: number;
+  public readonly cap?: number;
+  public readonly billingUrl?: string;
+  public readonly limitScope?: string;
+  public readonly limitWindow?: string;
+  public readonly limit?: number;
+  public readonly remaining?: number;
+  public readonly reset?: number;
 
   constructor(message: string, status: number, statusText: string, headers: Headers, data?: any) {
-    super(message);
+    const reqId = headers?.get?.('x-request-id') || undefined;
+    const formattedMessage =
+      reqId && !message.includes(reqId) ? `${message} (x-request-id: ${reqId})` : message;
+    super(formattedMessage);
     this.name = 'ApiError';
     this.status = status;
     this.statusText = statusText;
     this.headers = headers;
     this.data = data;
+    this.requestId = reqId;
+    this.apiVersion = headers?.get?.('api-version') || undefined;
+
+    const retryHeader = headers?.get?.('retry-after');
+    let parsedRetryAfter: number | undefined;
+    if (retryHeader !== null && retryHeader !== undefined && retryHeader !== '') {
+      const n = Number(retryHeader);
+      if (Number.isFinite(n)) {
+        parsedRetryAfter = n;
+      }
+    }
+
+    const obj = data && typeof data === 'object' && !Array.isArray(data) ? data : undefined;
+    const strField = (k: string): string | undefined =>
+      typeof obj?.[k] === 'string' && obj[k].length > 0 ? obj[k] : undefined;
+    const strList = (k: string): string[] =>
+      Array.isArray(obj?.[k]) ? obj[k].filter((v: unknown): v is string => typeof v === 'string') : [];
+    const numField = (k: string): number | undefined => {
+      const v = obj?.[k];
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+      if (typeof v === 'string' && /^-?\d+$/.test(v.trim())) return Number(v.trim());
+      return undefined;
+    };
+
+    this.errorType = strField('type');
+    this.title = strField('title');
+    this.detail = strField('detail');
+    this.missingScopes = strList('missing_scopes');
+    this.providedAuthType = strField('provided_auth_type');
+    this.supportedAuthTypes = strList('supported_auth_types');
+    this.used = numField('used');
+    this.cap = numField('cap');
+    this.billingUrl = strField('billing_url');
+    this.limitScope = strField('limit_scope');
+    this.limitWindow = strField('limit_window');
+    this.limit = numField('limit');
+    this.remaining = numField('remaining');
+    this.reset = numField('reset');
+    if (parsedRetryAfter === undefined) {
+      const bodyRetry = obj?.retry_after;
+      if (typeof bodyRetry === 'number' && Number.isFinite(bodyRetry)) {
+        parsedRetryAfter = bodyRetry;
+      } else if (typeof bodyRetry === 'string' && bodyRetry.trim() !== '') {
+        const n = Number(bodyRetry);
+        if (Number.isFinite(n)) parsedRetryAfter = n;
+      }
+    }
+    this.retryAfter = parsedRetryAfter;
   }
 }
 
@@ -307,11 +377,16 @@ export class Client {
     this.maxRetries = (config as ClientConfig)?.maxRetries ?? 3;
     
     // Initialize headers
+    const customHeaders = (config as ClientConfig)?.headers || {};
+    const apiMinorVersion = (config as ClientConfig)?.apiMinorVersion;
     const defaultHeaders: Record<string, string> = {
       'User-Agent': 'xdk-typescript/{{ version }}',
       'Content-Type': 'application/json',
       'Accept': 'application/json',
-      ...((config as ClientConfig)?.headers || {}),
+      ...(apiMinorVersion !== undefined && apiMinorVersion !== null && String(apiMinorVersion) !== ''
+        ? { 'x-api-minor-version': String(apiMinorVersion) }
+        : {}),
+      ...customHeaders,
     };
     
     this.headers = httpClient.createHeaders(defaultHeaders);

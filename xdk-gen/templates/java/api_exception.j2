@@ -1,6 +1,7 @@
 package com.x.xdk;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -13,6 +14,23 @@ public class XApiException extends RuntimeException {
     private final Map<String, List<String>> headers;
     private final String rawBody;
     private final JsonNode errorData;
+    private final String requestId;
+    private final Double retryAfter;
+    private final String apiVersion;
+    private final String errorType;
+    private final String title;
+    private final String detail;
+    private final List<String> missingScopes;
+    private final String providedAuthType;
+    private final List<String> supportedAuthTypes;
+    private final Long used;
+    private final Long cap;
+    private final String billingUrl;
+    private final String limitScope;
+    private final String limitWindow;
+    private final Long limit;
+    private final Long remaining;
+    private final Long reset;
 
     public XApiException(
             String message,
@@ -20,11 +38,30 @@ public class XApiException extends RuntimeException {
             Map<String, List<String>> headers,
             String rawBody,
             JsonNode errorData) {
-        super(message);
+        super(formatMessage(message, firstHeader(headers, "x-request-id")));
         this.statusCode = statusCode;
-        this.headers = headers != null ? headers : Collections.emptyMap();
+        this.headers = headers != null ? headers : Collections.<String, List<String>>emptyMap();
         this.rawBody = rawBody;
         this.errorData = errorData;
+        this.requestId = firstHeader(this.headers, "x-request-id");
+        this.apiVersion = firstHeader(this.headers, "api-version");
+        Double headerRetryAfter = parseDouble(firstHeader(this.headers, "retry-after"));
+        this.errorType = textField(errorData, "type");
+        this.title = textField(errorData, "title");
+        this.detail = textField(errorData, "detail");
+        this.missingScopes = stringListField(errorData, "missing_scopes");
+        this.providedAuthType = textField(errorData, "provided_auth_type");
+        this.supportedAuthTypes = stringListField(errorData, "supported_auth_types");
+        this.used = longField(errorData, "used");
+        this.cap = longField(errorData, "cap");
+        this.billingUrl = textField(errorData, "billing_url");
+        this.limitScope = textField(errorData, "limit_scope");
+        this.limitWindow = textField(errorData, "limit_window");
+        this.limit = longField(errorData, "limit");
+        this.remaining = longField(errorData, "remaining");
+        this.reset = longField(errorData, "reset");
+        this.retryAfter =
+                headerRetryAfter != null ? headerRetryAfter : doubleField(errorData, "retry_after");
     }
 
     public XApiException(String message, Throwable cause) {
@@ -33,6 +70,23 @@ public class XApiException extends RuntimeException {
         this.headers = Collections.emptyMap();
         this.rawBody = null;
         this.errorData = null;
+        this.requestId = null;
+        this.retryAfter = null;
+        this.apiVersion = null;
+        this.errorType = null;
+        this.title = null;
+        this.detail = null;
+        this.missingScopes = Collections.emptyList();
+        this.providedAuthType = null;
+        this.supportedAuthTypes = Collections.emptyList();
+        this.used = null;
+        this.cap = null;
+        this.billingUrl = null;
+        this.limitScope = null;
+        this.limitWindow = null;
+        this.limit = null;
+        this.remaining = null;
+        this.reset = null;
     }
 
     public int getStatusCode() {
@@ -49,5 +103,172 @@ public class XApiException extends RuntimeException {
 
     public JsonNode getErrorData() {
         return errorData;
+    }
+
+    public String getRequestId() {
+        return requestId;
+    }
+
+    public Double getRetryAfter() {
+        return retryAfter;
+    }
+
+    public String getApiVersion() {
+        return apiVersion;
+    }
+
+    public String getErrorType() {
+        return errorType;
+    }
+
+    public String getTitle() {
+        return title;
+    }
+
+    public String getDetail() {
+        return detail;
+    }
+
+    public List<String> getMissingScopes() {
+        return missingScopes;
+    }
+
+    public String getProvidedAuthType() {
+        return providedAuthType;
+    }
+
+    public List<String> getSupportedAuthTypes() {
+        return supportedAuthTypes;
+    }
+
+    public Long getUsed() {
+        return used;
+    }
+
+    public Long getCap() {
+        return cap;
+    }
+
+    public String getBillingUrl() {
+        return billingUrl;
+    }
+
+    public String getLimitScope() {
+        return limitScope;
+    }
+
+    public String getLimitWindow() {
+        return limitWindow;
+    }
+
+    public Long getLimit() {
+        return limit;
+    }
+
+    public Long getRemaining() {
+        return remaining;
+    }
+
+    public Long getReset() {
+        return reset;
+    }
+
+    private static String formatMessage(String message, String requestId) {
+        if (requestId == null || requestId.isEmpty()) {
+            return message;
+        }
+        String base = message != null ? message : "HTTP Error";
+        if (base.contains(requestId)) {
+            return base;
+        }
+        return base + " (x-request-id: " + requestId + ")";
+    }
+
+    private static String firstHeader(Map<String, List<String>> headers, String name) {
+        if (headers == null || name == null) {
+            return null;
+        }
+        for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
+            if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(name)) {
+                List<String> values = entry.getValue();
+                if (values != null && !values.isEmpty()) {
+                    String val = values.get(0);
+                    if (val != null && !val.isEmpty()) {
+                        return val;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String textField(JsonNode node, String field) {
+        if (node == null || !node.isObject() || !node.hasNonNull(field)) {
+            return null;
+        }
+        JsonNode val = node.get(field);
+        if (val.isTextual()) {
+            String s = val.asText();
+            return s.isEmpty() ? null : s;
+        }
+        return null;
+    }
+
+    private static List<String> stringListField(JsonNode node, String field) {
+        if (node == null || !node.isObject() || !node.has(field) || !node.get(field).isArray()) {
+            return Collections.emptyList();
+        }
+        List<String> out = new ArrayList<>();
+        for (JsonNode item : node.get(field)) {
+            if (item != null && item.isTextual()) {
+                out.add(item.asText());
+            }
+        }
+        return Collections.unmodifiableList(out);
+    }
+
+    private static Long longField(JsonNode node, String field) {
+        if (node == null || !node.isObject() || !node.hasNonNull(field)) {
+            return null;
+        }
+        JsonNode val = node.get(field);
+        if (val.isIntegralNumber()) {
+            return Long.valueOf(val.asLong());
+        }
+        if (val.isTextual()) {
+            try {
+                return Long.valueOf(Long.parseLong(val.asText().trim()));
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static Double doubleField(JsonNode node, String field) {
+        if (node == null || !node.isObject() || !node.hasNonNull(field)) {
+            return null;
+        }
+        JsonNode val = node.get(field);
+        if (val.isNumber()) {
+            double d = val.asDouble();
+            return Double.isNaN(d) || Double.isInfinite(d) ? null : Double.valueOf(d);
+        }
+        if (val.isTextual()) {
+            return parseDouble(val.asText());
+        }
+        return null;
+    }
+
+    private static Double parseDouble(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            double d = Double.parseDouble(raw.trim());
+            return Double.isNaN(d) || Double.isInfinite(d) ? null : Double.valueOf(d);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 }

@@ -40,6 +40,7 @@ public sealed class XClient : IDisposable
     public TimeSpan Timeout { get; }
     public bool Retry { get; }
     public int MaxRetries { get; }
+    public string? ApiMinorVersion { get; }
     public JsonSerializerOptions JsonOptions { get; }
 
 {% for tag in tags %}
@@ -59,12 +60,19 @@ public sealed class XClient : IDisposable
         Timeout = opts.Timeout;
         Retry = opts.Retry;
         MaxRetries = Math.Max(0, opts.MaxRetries);
+        ApiMinorVersion = string.IsNullOrWhiteSpace(opts.ApiMinorVersion)
+            ? null
+            : opts.ApiMinorVersion!.Trim();
 
         _defaultHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["User-Agent"] = UserAgent,
             ["Accept"] = "application/json",
         };
+        if (!string.IsNullOrEmpty(ApiMinorVersion))
+        {
+            _defaultHeaders["x-api-minor-version"] = ApiMinorVersion!;
+        }
         foreach (var kv in opts.Headers)
         {
             _defaultHeaders[kv.Key] = kv.Value;

@@ -175,3 +175,121 @@ describe('OAuth2 token flow error handling', () => {
     expect(error.message).toBe(`HTTP error! status: 400, body: ${body}`);
   });
 });
+
+describe('ApiError structured RFC 7807 fields and x-api-minor-version header', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('extracts x-request-id, api-version, retry-after, and structured 403/402/429 fields', async () => {
+    const capturedHeaders: Array<Headers> = [];
+    const responses = [
+      new Response(
+        JSON.stringify({
+          type: 'https://api.x.com/2/problems/missing-scopes',
+          title: 'Forbidden',
+          detail: 'Missing required scopes',
+          missing_scopes: ['tweet.write', 'users.read'],
+        }),
+        {
+          status: 403,
+          statusText: 'Forbidden',
+          headers: {
+            'x-request-id': '0123456789abcdef',
+            'api-version': '2.174',
+          },
+        }
+      ),
+      new Response(
+        JSON.stringify({
+          type: 'https://api.x.com/2/problems/unsupported-authentication',
+          title: 'Unsupported Authentication',
+          provided_auth_type: 'OAuth2AppOnly',
+          supported_auth_types: ['OAuth2UserContext', 'OAuth1UserContext'],
+        }),
+        {
+          status: 403,
+          statusText: 'Forbidden',
+          headers: { 'x-request-id': 'fedcba9876543210' },
+        }
+      ),
+      new Response(
+        JSON.stringify({
+          type: 'https://api.x.com/2/problems/usage-capped',
+          title: 'UsageCapExceeded',
+          used: 1000,
+          cap: 1000,
+          limit_scope: 'app',
+          limit_window: '15m',
+          limit: 450,
+          remaining: 0,
+          reset: 1764800000,
+          retry_after: 60,
+        }),
+        {
+          status: 429,
+          statusText: 'Too Many Requests',
+          headers: { 'x-request-id': '1111222233334444' },
+        }
+      ),
+      new Response(
+        JSON.stringify({
+          type: 'https://api.x.com/2/problems/credits-depleted',
+          title: 'CreditsDepleted',
+          billing_url: 'https://console.x.com',
+        }),
+        {
+          status: 402,
+          statusText: 'Payment Required',
+          headers: { 'x-request-id': 'aaaa5555bbbb6666' },
+        }
+      ),
+    ];
+
+    const client = new Client({
+      baseUrl: 'https://api.example.com',
+      bearerToken: 'test-bearer',
+      apiMinorVersion: 174,
+    });
+
+    let idx = 0;
+    jest.spyOn(client.httpClient, 'request').mockImplementation(async (_url, init: any) => {
+      capturedHeaders.push(new Headers(init?.headers));
+      return responses[idx++] as any;
+    });
+
+    const errScopes = (await captureRejection(() =>
+      client.request('POST', '/2/tweets')
+    )) as ApiError;
+    expect(errScopes).toBeInstanceOf(ApiError);
+    expect(errScopes.requestId).toBe('0123456789abcdef');
+    expect(errScopes.apiVersion).toBe('2.174');
+    expect(errScopes.errorType).toBe('https://api.x.com/2/problems/missing-scopes');
+    expect(errScopes.missingScopes).toEqual(['tweet.write', 'users.read']);
+    expect(errScopes.message).toContain('0123456789abcdef');
+    expect(capturedHeaders[0].get('x-api-minor-version')).toBe('174');
+
+    const errAuth = (await captureRejection(() =>
+      client.request('POST', '/2/tweets')
+    )) as ApiError;
+    expect(errAuth.providedAuthType).toBe('OAuth2AppOnly');
+    expect(errAuth.supportedAuthTypes).toEqual(['OAuth2UserContext', 'OAuth1UserContext']);
+
+    const errCap = (await captureRejection(() =>
+      client.request('GET', '/2/tweets')
+    )) as ApiError;
+    expect(errCap.used).toBe(1000);
+    expect(errCap.cap).toBe(1000);
+    expect(errCap.limitScope).toBe('app');
+    expect(errCap.limitWindow).toBe('15m');
+    expect(errCap.limit).toBe(450);
+    expect(errCap.remaining).toBe(0);
+    expect(errCap.reset).toBe(1764800000);
+    expect(errCap.retryAfter).toBe(60);
+
+    const errCredits = (await captureRejection(() =>
+      client.request('GET', '/2/tweets')
+    )) as ApiError;
+    expect(errCredits.billingUrl).toBe('https://console.x.com');
+  });
+});
