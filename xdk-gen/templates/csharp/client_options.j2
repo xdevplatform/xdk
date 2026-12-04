@@ -19,5 +19,6 @@ public sealed class XClientOptions
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
     public bool Retry { get; set; } = false;
     public int MaxRetries { get; set; } = 3;
+    public string? ApiMinorVersion { get; set; }
     public HttpClient? HttpClient { get; set; }
 }

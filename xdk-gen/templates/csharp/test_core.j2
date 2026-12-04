@@ -366,6 +366,96 @@ public class XClientCoreTests
         Assert.Equal(1, authAttempts);
     }
 
+    [Fact]
+    public async Task ApiExceptionExposesStructuredFieldsAndClientSendsApiMinorVersionHeader()
+    {
+        var seenMinorHeaders = new List<string?>();
+        var responses = new Queue<(HttpStatusCode Status, Dictionary<string, string> Headers, string Body)>(new[]
+        {
+            (
+                HttpStatusCode.Forbidden,
+                new Dictionary<string, string> { ["x-request-id"] = "0123456789abcdef", ["api-version"] = "2.174" },
+                """{"type":"https://api.x.com/2/problems/missing-scopes","title":"Forbidden","detail":"Missing scopes","missing_scopes":["tweet.write","users.read"]}"""
+            ),
+            (
+                HttpStatusCode.Forbidden,
+                new Dictionary<string, string> { ["x-request-id"] = "fedcba9876543210" },
+                """{"type":"https://api.x.com/2/problems/unsupported-authentication","provided_auth_type":"OAuth2AppOnly","supported_auth_types":["OAuth2UserContext","OAuth1UserContext"]}"""
+            ),
+            (
+                (HttpStatusCode)429,
+                new Dictionary<string, string> { ["x-request-id"] = "1111222233334444" },
+                """{"type":"https://api.x.com/2/problems/usage-capped","used":1000,"cap":1000,"limit_scope":"app","limit_window":"15m","limit":450,"remaining":0,"reset":1764800000,"retry_after":60}"""
+            ),
+            (
+                HttpStatusCode.PaymentRequired,
+                new Dictionary<string, string> { ["x-request-id"] = "aaaa5555bbbb6666" },
+                """{"type":"https://api.x.com/2/problems/credits-depleted","billing_url":"https://console.x.com"}"""
+            ),
+        });
+
+        using var http = new HttpClient(new StubMessageHandler(req =>
+        {
+            req.Headers.TryGetValues("x-api-minor-version", out var vals);
+            seenMinorHeaders.Add(vals != null ? string.Join(",", vals) : null);
+            var item = responses.Dequeue();
+            var res = new HttpResponseMessage(item.Status)
+            {
+                Content = new StringContent(item.Body, Encoding.UTF8, "application/json")
+            };
+            foreach (var kv in item.Headers)
+            {
+                res.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
+            }
+            return res;
+        }));
+
+        using var client = new XClient(new XClientOptions
+        {
+            BearerToken = "bt",
+            ApiMinorVersion = "174",
+            HttpClient = http,
+        });
+
+        var eScopes = await Assert.ThrowsAsync<XApiException>(() =>
+            client.SendJsonAsync<JsonElement>(HttpMethod.Post, "/2/tweets", null, null, null, "application/json", new[] { "BearerToken" }));
+        Assert.Equal("0123456789abcdef", eScopes.RequestId);
+        Assert.Equal("2.174", eScopes.ApiVersion);
+        Assert.Equal("https://api.x.com/2/problems/missing-scopes", eScopes.ErrorType);
+        Assert.Equal(new[] { "tweet.write", "users.read" }, eScopes.MissingScopes);
+        Assert.Contains("0123456789abcdef", eScopes.Message);
+
+        var eAuth = await Assert.ThrowsAsync<XApiException>(() =>
+            client.SendJsonAsync<JsonElement>(HttpMethod.Post, "/2/tweets", null, null, null, "application/json", new[] { "BearerToken" }));
+        Assert.Equal("OAuth2AppOnly", eAuth.ProvidedAuthType);
+        Assert.Equal(new[] { "OAuth2UserContext", "OAuth1UserContext" }, eAuth.SupportedAuthTypes);
+
+        var eCap = await Assert.ThrowsAsync<XApiException>(() =>
+            client.SendJsonAsync<JsonElement>(HttpMethod.Get, "/2/tweets", null, null, null, "application/json", new[] { "BearerToken" }));
+        Assert.Equal(1000L, eCap.Used);
+        Assert.Equal(1000L, eCap.Cap);
+        Assert.Equal("app", eCap.LimitScope);
+        Assert.Equal("15m", eCap.LimitWindow);
+        Assert.Equal(450L, eCap.Limit);
+        Assert.Equal(0L, eCap.Remaining);
+        Assert.Equal(1764800000L, eCap.Reset);
+        Assert.Equal(60.0, eCap.RetryAfter);
+
+        var eCredits = await Assert.ThrowsAsync<XApiException>(() =>
+            client.SendJsonAsync<JsonElement>(HttpMethod.Get, "/2/tweets", null, null, null, "application/json", new[] { "BearerToken" }));
+        Assert.Equal("https://console.x.com", eCredits.BillingUrl);
+
+        Assert.Equal(new string?[] { "174", "174", "174", "174" }, seenMinorHeaders);
+    }
+
+    private sealed class StubMessageHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _fn;
+        public StubMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> fn) => _fn = fn;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(_fn(request));
+    }
+
     private sealed class SilentStallStream : Stream
     {
         private readonly byte[]? _initial;

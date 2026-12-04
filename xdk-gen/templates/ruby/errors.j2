@@ -14,7 +14,10 @@ module Xdk
 
   # Raised when the X API returns a non-2xx HTTP status code.
   class ApiError < Error
-    attr_reader :status, :headers, :body, :json, :request_id, :retry_after
+    attr_reader :status, :headers, :body, :json, :request_id, :retry_after, :api_version,
+                :error_type, :title, :detail, :missing_scopes, :provided_auth_type,
+                :supported_auth_types, :used, :cap, :billing_url, :limit_scope,
+                :limit_window, :limit, :remaining, :reset
 
     def initialize(status:, body: "", headers: {}, message: nil)
       @status = status.to_i
@@ -22,7 +25,30 @@ module Xdk
       @body = body.to_s
       @json = parse_json(@body)
       @request_id = @headers["x-request-id"]
+      @api_version = @headers["api-version"]
       @retry_after = parse_retry_after(@headers["retry-after"])
+
+      if @json.is_a?(Hash)
+        @error_type = string_field(@json, "type")
+        @title = string_field(@json, "title")
+        @detail = string_field(@json, "detail")
+        @missing_scopes = string_array_field(@json, "missing_scopes")
+        @provided_auth_type = string_field(@json, "provided_auth_type")
+        @supported_auth_types = string_array_field(@json, "supported_auth_types")
+        @used = integer_field(@json, "used")
+        @cap = integer_field(@json, "cap")
+        @billing_url = string_field(@json, "billing_url")
+        @limit_scope = string_field(@json, "limit_scope")
+        @limit_window = string_field(@json, "limit_window")
+        @limit = integer_field(@json, "limit")
+        @remaining = integer_field(@json, "remaining")
+        @reset = integer_field(@json, "reset")
+        @retry_after = parse_retry_after(@json["retry_after"]) if @retry_after.nil?
+      else
+        @missing_scopes = []
+        @supported_auth_types = []
+      end
+
       super(message || build_message)
     end
 
@@ -49,6 +75,26 @@ module Xdk
 
       Float(raw)
     rescue ArgumentError, TypeError
+      nil
+    end
+
+    def string_field(hash, key)
+      val = hash[key]
+      val.is_a?(String) && !val.empty? ? val : nil
+    end
+
+    def string_array_field(hash, key)
+      val = hash[key]
+      return [] unless val.is_a?(Array)
+
+      val.select { |item| item.is_a?(String) }
+    end
+
+    def integer_field(hash, key)
+      val = hash[key]
+      return val if val.is_a?(Integer)
+      return val.to_i if val.is_a?(String) && val.match?(/\A-?\d+\z/)
+
       nil
     end
 

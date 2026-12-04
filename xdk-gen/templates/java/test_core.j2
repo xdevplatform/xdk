@@ -418,6 +418,145 @@ public class XClientCoreTest {
         assertEquals(1, authAttempts.get());
     }
 
+    @Test
+    void apiExceptionExposesStructuredFieldsAndClientSendsApiMinorVersionHeader() {
+        final List<HttpTransport.TransportRequest> captured = new ArrayList<>();
+        final AtomicInteger call = new AtomicInteger(0);
+        HttpTransport stub =
+                new HttpTransport() {
+                    @Override
+                    public TransportResponse send(TransportRequest request) {
+                        captured.add(request);
+                        int i = call.getAndIncrement();
+                        Map<String, List<String>> hdrs = new LinkedHashMap<>();
+                        if (i == 0) {
+                            hdrs.put("x-request-id", Collections.singletonList("0123456789abcdef"));
+                            hdrs.put("api-version", Collections.singletonList("2.174"));
+                            String body =
+                                    "{\"type\":\"https://api.x.com/2/problems/missing-scopes\","
+                                            + "\"title\":\"Forbidden\","
+                                            + "\"detail\":\"Missing scopes\","
+                                            + "\"missing_scopes\":[\"tweet.write\",\"users.read\"]}";
+                            return new TransportResponse(
+                                    403, hdrs, body.getBytes(StandardCharsets.UTF_8));
+                        }
+                        if (i == 1) {
+                            hdrs.put("x-request-id", Collections.singletonList("fedcba9876543210"));
+                            String body =
+                                    "{\"type\":\"https://api.x.com/2/problems/unsupported-authentication\","
+                                            + "\"provided_auth_type\":\"OAuth2AppOnly\","
+                                            + "\"supported_auth_types\":[\"OAuth2UserContext\",\"OAuth1UserContext\"]}";
+                            return new TransportResponse(
+                                    403, hdrs, body.getBytes(StandardCharsets.UTF_8));
+                        }
+                        if (i == 2) {
+                            hdrs.put("x-request-id", Collections.singletonList("1111222233334444"));
+                            String body =
+                                    "{\"type\":\"https://api.x.com/2/problems/usage-capped\","
+                                            + "\"used\":1000,\"cap\":1000,"
+                                            + "\"limit_scope\":\"app\",\"limit_window\":\"15m\","
+                                            + "\"limit\":450,\"remaining\":0,\"reset\":1764800000,"
+                                            + "\"retry_after\":60}";
+                            return new TransportResponse(
+                                    429, hdrs, body.getBytes(StandardCharsets.UTF_8));
+                        }
+                        hdrs.put("x-request-id", Collections.singletonList("aaaa5555bbbb6666"));
+                        String body =
+                                "{\"type\":\"https://api.x.com/2/problems/credits-depleted\","
+                                        + "\"billing_url\":\"https://console.x.com\"}";
+                        return new TransportResponse(
+                                402, hdrs, body.getBytes(StandardCharsets.UTF_8));
+                    }
+
+                    @Override
+                    public InputStream sendStream(TransportRequest request) {
+                        throw new UnsupportedOperationException();
+                    }
+                };
+
+        XClient client =
+                XClient.builder()
+                        .bearerToken("bt")
+                        .apiMinorVersion(174)
+                        .transport(stub)
+                        .build();
+
+        XApiException eScopes =
+                assertThrows(
+                        XApiException.class,
+                        () ->
+                                client.sendJson(
+                                        "POST",
+                                        "/2/tweets",
+                                        null,
+                                        null,
+                                        null,
+                                        null,
+                                        Collections.singletonList("BearerToken"),
+                                        JsonNode.class));
+        assertEquals("174", captured.get(0).getHeaders().get("x-api-minor-version"));
+        assertEquals("0123456789abcdef", eScopes.getRequestId());
+        assertEquals("2.174", eScopes.getApiVersion());
+        assertEquals("https://api.x.com/2/problems/missing-scopes", eScopes.getErrorType());
+        assertEquals(Arrays.asList("tweet.write", "users.read"), eScopes.getMissingScopes());
+        assertTrue(eScopes.getMessage().contains("0123456789abcdef"));
+
+        XApiException eAuth =
+                assertThrows(
+                        XApiException.class,
+                        () ->
+                                client.sendJson(
+                                        "POST",
+                                        "/2/tweets",
+                                        null,
+                                        null,
+                                        null,
+                                        null,
+                                        Collections.singletonList("BearerToken"),
+                                        JsonNode.class));
+        assertEquals("OAuth2AppOnly", eAuth.getProvidedAuthType());
+        assertEquals(
+                Arrays.asList("OAuth2UserContext", "OAuth1UserContext"),
+                eAuth.getSupportedAuthTypes());
+
+        XApiException eCap =
+                assertThrows(
+                        XApiException.class,
+                        () ->
+                                client.sendJson(
+                                        "GET",
+                                        "/2/tweets",
+                                        null,
+                                        null,
+                                        null,
+                                        null,
+                                        Collections.singletonList("BearerToken"),
+                                        JsonNode.class));
+        assertEquals(Long.valueOf(1000L), eCap.getUsed());
+        assertEquals(Long.valueOf(1000L), eCap.getCap());
+        assertEquals("app", eCap.getLimitScope());
+        assertEquals("15m", eCap.getLimitWindow());
+        assertEquals(Long.valueOf(450L), eCap.getLimit());
+        assertEquals(Long.valueOf(0L), eCap.getRemaining());
+        assertEquals(Long.valueOf(1764800000L), eCap.getReset());
+        assertEquals(Double.valueOf(60.0), eCap.getRetryAfter());
+
+        XApiException eCredits =
+                assertThrows(
+                        XApiException.class,
+                        () ->
+                                client.sendJson(
+                                        "GET",
+                                        "/2/tweets",
+                                        null,
+                                        null,
+                                        null,
+                                        null,
+                                        Collections.singletonList("BearerToken"),
+                                        JsonNode.class));
+        assertEquals("https://console.x.com", eCredits.getBillingUrl());
+    }
+
     private static InputStream blockingStream(byte[] initialBytes) {
         return blockingStream(initialBytes, new AtomicBoolean(false));
     }

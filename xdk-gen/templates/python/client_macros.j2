@@ -418,7 +418,7 @@ headers = {% if operation.is_streaming %}{
             )
 
         # Check for errors
-        response.raise_for_status()
+        self.client._raise_for_status(response)
 
         # Parse the response data
         {% if operation.responses and (

@@ -21,6 +21,7 @@ public final class XClientConfig {
     private final Duration timeout;
     private final boolean retry;
     private final int maxRetries;
+    private final String apiMinorVersion;
     private final HttpTransport transport;
 
     private XClientConfig(Builder builder) {
@@ -36,6 +37,7 @@ public final class XClientConfig {
         this.timeout = builder.timeout;
         this.retry = builder.retry;
         this.maxRetries = builder.maxRetries;
+        this.apiMinorVersion = builder.apiMinorVersion;
         this.transport = builder.transport;
     }
 
@@ -79,6 +81,10 @@ public final class XClientConfig {
         return maxRetries;
     }
 
+    public String getApiMinorVersion() {
+        return apiMinorVersion;
+    }
+
     public HttpTransport getTransport() {
         return transport;
     }
@@ -93,6 +99,7 @@ public final class XClientConfig {
         private Duration timeout = Duration.ofSeconds(30);
         private boolean retry = false;
         private int maxRetries = 3;
+        private String apiMinorVersion;
         private HttpTransport transport;
 
         public Builder baseUrl(String baseUrl) {
@@ -144,6 +151,16 @@ public final class XClientConfig {
 
         public Builder maxRetries(int maxRetries) {
             this.maxRetries = maxRetries;
+            return this;
+        }
+
+        public Builder apiMinorVersion(int apiMinorVersion) {
+            this.apiMinorVersion = Integer.toString(apiMinorVersion);
+            return this;
+        }
+
+        public Builder apiMinorVersion(String apiMinorVersion) {
+            this.apiMinorVersion = apiMinorVersion;
             return this;
         }
 
