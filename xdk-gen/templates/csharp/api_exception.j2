@@ -71,7 +71,7 @@ public class XApiException : Exception
 
     private static string FormatMessage(string message, string? requestId)
     {
-        if (string.IsNullOrEmpty(requestId) || message.Contains(requestId, StringComparison.Ordinal))
+        if (string.IsNullOrEmpty(requestId) || message.IndexOf(requestId!, StringComparison.Ordinal) >= 0)
         {
             return message;
         }
@@ -176,7 +176,7 @@ public class XApiException : Exception
         {
             return null;
         }
-        return double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d)
+        return double.TryParse(raw!.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d)
             && !double.IsNaN(d)
             && !double.IsInfinity(d)
             ? d
