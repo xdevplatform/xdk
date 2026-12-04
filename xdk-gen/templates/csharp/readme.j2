@@ -1,12 +1,20 @@
 # XDK C# / .NET SDK
 
-Official C# / .NET SDK for the X API v2 (.NET 8+, zero external runtime dependencies).
+Official C# / .NET SDK for the X API v2 (.NET 8+ with zero external runtime dependencies, and .NET Framework 4.7.2+ via `netstandard2.0`).
 
 ## Installation
 
 ```bash
 dotnet add package XDevPlatform.Xdk --version {{ version }}
 ```
+
+### .NET Framework 4.7.2+ notes
+
+- On `netstandard2.0`, the package depends on Microsoft's `System.Text.Json` (`8.0.5`), `Microsoft.Bcl.AsyncInterfaces` (`8.0.0`), and `System.Threading.Tasks.Extensions` (`4.5.4`). `.NET 8+` consumers keep zero external dependencies.
+- On older Windows versions (such as Windows Server 2012 R2) or legacy `AppContext` TLS configurations, enable TLS 1.2 at startup:
+  ```csharp
+  System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+  ```
 
 ## Quick Start
 

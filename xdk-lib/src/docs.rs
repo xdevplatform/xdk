@@ -115,7 +115,7 @@ impl SdkDocLang {
             Self::Python => "Python 3.8+",
             Self::TypeScript => "Node.js 18+ (ESM & CommonJS)",
             Self::Java => "Java 8+",
-            Self::CSharp => ".NET 8.0+",
+            Self::CSharp => ".NET 8.0+ / .NET Framework 4.7.2+",
             Self::Ruby => "Ruby 3.0+",
         }
     }
