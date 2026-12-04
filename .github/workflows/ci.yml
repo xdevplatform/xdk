@@ -309,12 +309,17 @@ jobs:
                                   else if (req.StartsWith("GET /2/tweets/search/stream", StringComparison.Ordinal))
                                   {
                                       var call = Interlocked.Increment(ref streamCalls);
-                                      var head = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
+                                      var head = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n");
                                       await s.WriteAsync(head, 0, head.Length);
                                       if (call == 1)
                                       {
-                                          var line = Encoding.UTF8.GetBytes("\r\n{\"data\":{\"id\":\"1\",\"text\":\"hi\"}}\r\n");
-                                          await s.WriteAsync(line, 0, line.Length);
+                                          var payload = "\r\n{\"data\":{\"id\":\"1\",\"text\":\"hi\"}}\r\n";
+                                          var payloadBytes = Encoding.UTF8.GetBytes(payload);
+                                          var chunkHead = Encoding.ASCII.GetBytes(payloadBytes.Length.ToString("x") + "\r\n");
+                                          await s.WriteAsync(chunkHead, 0, chunkHead.Length);
+                                          await s.WriteAsync(payloadBytes, 0, payloadBytes.Length);
+                                          var chunkEnd = Encoding.ASCII.GetBytes("\r\n");
+                                          await s.WriteAsync(chunkEnd, 0, chunkEnd.Length);
                                           await s.FlushAsync();
                                           await Task.Delay(5000, cts.Token);
                                       }
