@@ -3,17 +3,17 @@
 
 [versions]
 # Python SDK version
-python = "0.14.1"
+python = "0.14.2"
 
 # TypeScript SDK version
-typescript = "0.10.1"
+typescript = "0.10.2"
 
 # Java SDK version
 java = "0.4.0"
 
 # C# SDK version
-csharp = "0.5.1"
+csharp = "0.5.2"
 
 # Ruby SDK version
-ruby = "0.2.1"
+ruby = "0.2.2"
 
