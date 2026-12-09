@@ -558,6 +558,7 @@ class MockXApiServer:
             "following": method != "DELETE",
             "pending_follow": False,
             "is_member": method != "DELETE",
+            "is_message_request": False,
             "liked": method != "DELETE",
             "muted": method != "DELETE",
             "muting": method != "DELETE",
