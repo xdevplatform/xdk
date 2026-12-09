@@ -6555,7 +6555,7 @@
         "security": [
           {
             "OAuth2UserToken": [
-              "media.write"
+              "media"
             ]
           },
           {
@@ -6615,7 +6615,7 @@
         "security": [
           {
             "OAuth2UserToken": [
-              "media.write"
+              "media"
             ]
           },
           {
@@ -6691,7 +6691,7 @@
         "security": [
           {
             "OAuth2UserToken": [
-              "media.write"
+              "media"
             ]
           },
           {
@@ -6763,7 +6763,7 @@
         "security": [
           {
             "OAuth2UserToken": [
-              "media.write"
+              "media"
             ]
           },
           {
@@ -10762,7 +10762,7 @@
         "security": [
           {
             "OAuth2UserToken": [
-              "media.write"
+              "media"
             ]
           },
           {
@@ -10822,7 +10822,7 @@
         "security": [
           {
             "OAuth2UserToken": [
-              "media.write"
+              "media"
             ]
           },
           {
@@ -10880,7 +10880,7 @@
         "security": [
           {
             "OAuth2UserToken": [
-              "media.write"
+              "media"
             ]
           },
           {
@@ -10940,7 +10940,7 @@
         "security": [
           {
             "OAuth2UserToken": [
-              "media.write"
+              "media"
             ]
           },
           {
@@ -11013,7 +11013,7 @@
         "security": [
           {
             "OAuth2UserToken": [
-              "media.write"
+              "media"
             ]
           },
           {
@@ -11078,7 +11078,7 @@
         "security": [
           {
             "OAuth2UserToken": [
-              "media.write"
+              "media"
             ]
           },
           {
@@ -11138,7 +11138,7 @@
         "security": [
           {
             "OAuth2UserToken": [
-              "media.write"
+              "media"
             ]
           },
           {
@@ -11213,7 +11213,7 @@
         "security": [
           {
             "OAuth2UserToken": [
-              "media.write"
+              "media"
             ]
           },
           {
@@ -22914,7 +22914,7 @@
               "list.write": "Create and manage Lists on your behalf.",
               "media.library.read": "View your media library, its analytics, and its monetization settings.",
               "media.library.write": "Add media to your media library and manage its monetization settings.",
-              "media.write": "Upload media, such as photos and videos, on your behalf.",
+              "media": "Upload and access media like photos and videos for you.",
               "mute.read": "View accounts you have muted.",
               "mute.write": "Mute and unmute accounts on your behalf.",
               "offline.access": "Request a refresh token for the app.",
