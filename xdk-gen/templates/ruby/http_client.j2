@@ -3,6 +3,7 @@
 require "json"
 require "net/http"
 require "openssl"
+require "securerandom"
 require "uri"
 
 module Xdk
@@ -12,6 +13,7 @@ module Xdk
   # Low-level Net::HTTP transport with timeout, User-Agent, and retry handling.
   class HttpClient
     RETRYABLE_STATUSES = [429, 500, 502, 503, 504].freeze
+    IDEMPOTENCY_CONFLICT_TYPE = "https://api.x.com/2/problems/idempotency-conflict"
     MAX_RETRY_AFTER = 5.0
 
     attr_accessor :timeout, :max_retries, :retry_backoff, :http_adapter
@@ -27,14 +29,23 @@ module Xdk
     # headers_factory (so OAuth 1.0a nonces and OAuth 2.0 tokens stay fresh).
     def request(method:, url:, query: nil, headers_factory: nil, headers: {}, body: nil)
       full_url = append_query(url, query)
+      auto_idempotency_key =
+        if @max_retries > 0 && method.to_s.upcase == "POST"
+          SecureRandom.uuid
+        end
       attempt = 0
 
       loop do
         req_headers = headers_factory ? headers_factory.call : headers.dup
         req_headers = { "User-Agent" => Xdk::USER_AGENT }.merge(req_headers)
+        if auto_idempotency_key &&
+           req_headers.keys.none? { |k| k.to_s.casecmp?("idempotency-key") }
+          req_headers["Idempotency-Key"] = auto_idempotency_key
+        end
 
         response = dispatch(method: method, url: full_url, headers: req_headers, body: body)
-        if @max_retries > 0 && attempt < @max_retries && RETRYABLE_STATUSES.include?(response.status)
+        if @max_retries > 0 && attempt < @max_retries &&
+           (RETRYABLE_STATUSES.include?(response.status) || idempotency_conflict?(response))
           delay = compute_delay(response.headers, attempt)
           attempt += 1
           sleep(delay) if delay > 0
@@ -104,6 +115,15 @@ module Xdk
       else
         raise ArgumentError, "Unsupported HTTP method: #{method}"
       end
+    end
+
+    def idempotency_conflict?(response)
+      return false unless response.status == 409 && response.body && !response.body.empty?
+
+      parsed = JSON.parse(response.body)
+      parsed.is_a?(Hash) && parsed["type"] == IDEMPOTENCY_CONFLICT_TYPE
+    rescue JSON::ParserError
+      false
     end
 
     def compute_delay(headers, attempt)

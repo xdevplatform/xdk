@@ -339,7 +339,7 @@ def run_communities_spaces_lists_examples(client: Client) -> None:
     )
     client.calls.get_call("call_1")
     _first_if_generator(client.calls.list_scheduled())
-    client.calls.leave_call("call_1")
+    {% if "leave_call" in operations_with_body %}client.calls.leave_call("call_1", body={}){% else %}client.calls.leave_call("call_1"){% endif %}
 
 
 def run_discovery_and_notes_examples(client: Client) -> None:

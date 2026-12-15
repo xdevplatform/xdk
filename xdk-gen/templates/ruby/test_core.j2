@@ -196,6 +196,74 @@ class CoreTest < Minitest::Test
     assert_equal "https://console.x.com", err_credits.billing_url
   end
 
+  def test_idempotency_key_auto_generated_on_retried_post_and_retries_conflict
+    post_attempt = 0
+    adapter = MockHttpAdapter.new do |req|
+      if req[:url].end_with?("/2/tweets/unreplayable")
+        Xdk::HttpResponse.new(
+          status: 409,
+          headers: {},
+          body: '{"type":"https://api.x.com/2/problems/idempotency-response-unavailable","title":"Idempotency Response Unavailable","status":409}'
+        )
+      elsif req[:method].to_s.upcase == "GET"
+        Xdk::HttpResponse.new(status: 200, headers: {}, body: '{"data":{}}')
+      else
+        post_attempt += 1
+        if post_attempt == 1
+          Xdk::HttpResponse.new(status: 503, headers: { "retry-after" => "0" }, body: '{"title":"Service Unavailable"}')
+        elsif post_attempt == 2
+          Xdk::HttpResponse.new(
+            status: 409,
+            headers: { "retry-after" => "0" },
+            body: '{"type":"https://api.x.com/2/problems/idempotency-conflict","title":"Idempotency Conflict","status":409}'
+          )
+        else
+          Xdk::HttpResponse.new(status: 201, headers: {}, body: '{"data":{"id":"post-1"}}')
+        end
+      end
+    end
+
+    client = Xdk::Client.new(
+      base_url: "https://api.example.com",
+      bearer_token: "bt",
+      max_retries: 3,
+      retry_backoff: 0.0,
+      http_adapter: adapter
+    )
+
+    res = client.execute_request(method: "POST", path: "/2/tweets", schemes: ["BearerToken"], body: { text: "hi" })
+    assert_equal({ "data" => { "id" => "post-1" } }, res)
+    keys = adapter.requests.map { |r| r[:headers]["Idempotency-Key"] }
+    assert_equal 3, keys.length
+    refute_nil keys[0]
+    assert_equal 36, keys[0].length
+    assert_equal keys[0], keys[1]
+    assert_equal keys[0], keys[2]
+
+    # Explicit Idempotency-Key is preserved verbatim.
+    client.execute_request(
+      method: "POST",
+      path: "/2/tweets",
+      schemes: ["BearerToken"],
+      headers: { "Idempotency-Key" => "explicit-rb-key" },
+      body: { text: "hi" }
+    )
+    assert_equal "explicit-rb-key", adapter.requests.last[:headers]["Idempotency-Key"]
+
+    # GET does not auto-generate an Idempotency-Key.
+    client.execute_request(method: "GET", path: "/2/users/me", schemes: ["BearerToken"])
+    assert_nil adapter.requests.last[:headers]["Idempotency-Key"]
+
+    # 409 idempotency-response-unavailable is NOT retried.
+    before = adapter.requests.length
+    err = assert_raises(Xdk::ApiError) do
+      client.execute_request(method: "POST", path: "/2/tweets/unreplayable", schemes: ["BearerToken"], body: { text: "hi" })
+    end
+    assert_equal 1, adapter.requests.length - before
+    assert_equal 409, err.status
+    assert_equal "https://api.x.com/2/problems/idempotency-response-unavailable", err.error_type
+  end
+
   def test_paginator_stops_when_token_absent_or_repeated
     pages = [
       { "data" => [1, 2], "meta" => { "next_token" => "t2" } },

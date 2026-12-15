@@ -128,6 +128,7 @@ pub struct TagsContext {
 pub struct SdkContext {
     pub tags: Vec<TagInfo>,
     pub version: String,
+    pub operations_with_body: Vec<String>,
 }
 
 /// Context for rendering test templates

@@ -299,9 +299,18 @@ macro_rules! language {
 
                 // Handle singleton template renders (once per SDK)
                 let tag_infos: Vec<_> = tags.iter().map(|tag| TagInfo::new(tag, $class_casing, $import_casing, $variable_casing)).collect();
+                let mut operations_with_body: Vec<String> = operations
+                    .values()
+                    .flat_map(|groups| groups.iter())
+                    .filter(|g| g.operation.request_body.is_some())
+                    .map(|g| g.metadata.normalized_operation_id.join("_"))
+                    .collect();
+                operations_with_body.sort();
+                operations_with_body.dedup();
                 let sdk_context = SdkContext {
                     tags: tag_infos,
                     version: version.to_string(),
+                    operations_with_body,
                 };
 
                 $(

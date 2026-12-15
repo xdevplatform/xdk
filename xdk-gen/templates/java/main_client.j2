@@ -28,6 +28,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * Primary client for interacting with the X API v2.
@@ -35,6 +36,8 @@ import java.util.Set;
 public final class XClient implements AutoCloseable {
     public static final String VERSION = "{{ version }}";
     public static final String USER_AGENT = "xdk-java/{{ version }}";
+    private static final String IDEMPOTENCY_CONFLICT_TYPE =
+            "https://api.x.com/2/problems/idempotency-conflict";
     private static final Set<Integer> RETRYABLE_STATUSES =
             Collections.unmodifiableSet(new HashSet<>(Arrays.asList(429, 500, 502, 503, 504)));
 
@@ -358,6 +361,18 @@ public final class XClient implements AutoCloseable {
                 cfg);
     }
 
+    private static boolean hasHeaderIgnoreCase(Map<String, String> headers, String target) {
+        if (headers == null || headers.isEmpty()) {
+            return false;
+        }
+        for (String key : headers.keySet()) {
+            if (key != null && key.equalsIgnoreCase(target)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private HttpTransport.TransportResponse executeRequest(
             String method,
             String path,
@@ -367,6 +382,18 @@ public final class XClient implements AutoCloseable {
             String contentType,
             List<String> securitySchemes) {
         int maxAttempts = retry ? (maxRetries + 1) : 1;
+        Map<String, String> attemptExtraHeaders = extraHeaders;
+        if ("POST".equalsIgnoreCase(method)
+                && maxAttempts > 1
+                && !hasHeaderIgnoreCase(defaultHeaders, "Idempotency-Key")
+                && !hasHeaderIgnoreCase(extraHeaders, "Idempotency-Key")) {
+            Map<String, String> copy = new LinkedHashMap<>();
+            if (extraHeaders != null) {
+                copy.putAll(extraHeaders);
+            }
+            copy.put("Idempotency-Key", UUID.randomUUID().toString());
+            attemptExtraHeaders = copy;
+        }
 
         for (int attempt = 0; attempt < maxAttempts; attempt++) {
             HttpTransport.TransportRequest req =
@@ -374,7 +401,7 @@ public final class XClient implements AutoCloseable {
                             method,
                             path,
                             queryParams,
-                            extraHeaders,
+                            attemptExtraHeaders,
                             body,
                             contentType,
                             securitySchemes,
@@ -414,6 +441,13 @@ public final class XClient implements AutoCloseable {
                         }
                     } catch (Exception ignored) {
                     }
+                }
+                if (attempt + 1 < maxAttempts
+                        && status == 409
+                        && errorNode != null
+                        && IDEMPOTENCY_CONFLICT_TYPE.equals(errorNode.path("type").asText(""))) {
+                    sleepForRetry(attempt, res.firstHeader("retry-after"));
+                    continue;
                 }
                 throw new XApiException(message, status, res.getHeaders(), rawText, errorNode);
             } catch (XApiException e) {

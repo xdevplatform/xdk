@@ -9,6 +9,7 @@ Generated automatically - do not edit manually.
 """
 
 import time
+import uuid
 import requests
 from typing import Dict, List, Optional, Union, Any, Callable
 
@@ -278,6 +279,19 @@ class Client:
         if self.oauth2_auth and isinstance(self.oauth2_auth.token, dict):
             self.oauth2_auth.token['access_token'] = value
 
+    @staticmethod
+    def _is_idempotency_conflict(response: requests.Response) -> bool:
+        if getattr(response, 'status_code', None) != 409:
+            return False
+        try:
+            data = response.json()
+        except Exception:
+            return False
+        return (
+            isinstance(data, dict)
+            and data.get('type') == 'https://api.x.com/2/problems/idempotency-conflict'
+        )
+
     def _send_with_retry(
         self,
         method_name: str,
@@ -289,18 +303,44 @@ class Client:
         if self.timeout is not None and 'timeout' not in kwargs:
             kwargs['timeout'] = self.timeout
 
+        auto_idempotency_key: Optional[str] = None
+        if self.max_retries > 0 and method_name.upper() == 'POST':
+            auto_idempotency_key = str(uuid.uuid4())
+        base_headers = kwargs.get('headers')
+
         request_fn = getattr(self.session, method_name.lower())
         attempt = 0
         while True:
             if headers_factory is not None:
-                kwargs['headers'] = headers_factory()
+                attempt_headers = dict(headers_factory())
+            elif base_headers is not None:
+                attempt_headers = dict(base_headers)
+            else:
+                attempt_headers = None
+
+            if auto_idempotency_key is not None:
+                has_key = (
+                    _ci_header(getattr(self.session, 'headers', None), 'idempotency-key') is not None
+                    or _ci_header(attempt_headers, 'idempotency-key') is not None
+                )
+                if not has_key:
+                    if attempt_headers is None:
+                        attempt_headers = {}
+                    attempt_headers['Idempotency-Key'] = auto_idempotency_key
+
+            if attempt_headers is not None:
+                kwargs['headers'] = attempt_headers
+
             response = request_fn(url, **kwargs)
             status_code = getattr(response, 'status_code', None)
             if (
                 self.max_retries > 0
                 and attempt < self.max_retries
                 and isinstance(status_code, int)
-                and status_code in (429, 500, 502, 503, 504)
+                and (
+                    status_code in (429, 500, 502, 503, 504)
+                    or self._is_idempotency_conflict(response)
+                )
             ):
                 delay = self.retry_backoff * (2 ** attempt)
                 resp_headers = getattr(response, 'headers', None)
