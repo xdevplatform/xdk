@@ -478,6 +478,8 @@ class TestClientLoopbackE2E:
             assert seen_keys[-1] == "explicit-py-key"
 
             # 409 idempotency-response-unavailable is NOT retried.
+            from xdk import ApiError
+
             unreplayable = client._send_with_retry(
                 "POST", f"{server.base_url}/2/tweets/unreplayable", json={"text": "hi"}
             )
