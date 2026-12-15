@@ -292,4 +292,85 @@ describe('ApiError structured RFC 7807 fields and x-api-minor-version header', (
     )) as ApiError;
     expect(errCredits.billingUrl).toBe('https://console.x.com');
   });
+
+  it('auto-generates and reuses Idempotency-Key on retried POSTs and retries 409 idempotency-conflict only', async () => {
+    const seenKeys: Array<string | null> = [];
+    let attempt = 0;
+
+    const client = new Client({
+      baseUrl: 'https://api.example.com',
+      bearerToken: 'test-bearer',
+      retry: true,
+      maxRetries: 3,
+    });
+
+    jest.spyOn(client.httpClient, 'request').mockImplementation(async (url, init: any) => {
+      const headers = new Headers(init?.headers);
+      seenKeys.push(headers.get('Idempotency-Key'));
+      if (String(url).endsWith('/2/tweets/unreplayable')) {
+        return new Response(
+          JSON.stringify({
+            type: 'https://api.x.com/2/problems/idempotency-response-unavailable',
+            title: 'Idempotency Response Unavailable',
+            status: 409,
+          }),
+          { status: 409, statusText: 'Conflict' }
+        ) as any;
+      }
+      if (init?.method === 'GET') {
+        return new Response(JSON.stringify({ data: { id: '1' } }), { status: 200 }) as any;
+      }
+      attempt += 1;
+      if (attempt === 1) {
+        return new Response(JSON.stringify({ title: 'Service Unavailable' }), {
+          status: 503,
+          headers: { 'Retry-After': '0' },
+        }) as any;
+      }
+      if (attempt === 2) {
+        return new Response(
+          JSON.stringify({
+            type: 'https://api.x.com/2/problems/idempotency-conflict',
+            title: 'Idempotency Conflict',
+            status: 409,
+          }),
+          { status: 409, headers: { 'Retry-After': '0' } }
+        ) as any;
+      }
+      return new Response(JSON.stringify({ data: { id: 'post-1' } }), { status: 201 }) as any;
+    });
+
+    const created = await client.request('POST', '/2/tweets', {
+      body: JSON.stringify({ text: 'hello' }),
+    });
+    expect(created).toEqual({ data: { id: 'post-1' } });
+    expect(seenKeys).toHaveLength(3);
+    expect(seenKeys[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(seenKeys[1]).toBe(seenKeys[0]);
+    expect(seenKeys[2]).toBe(seenKeys[0]);
+
+    // Explicit RequestOptions.idempotencyKey is sent verbatim.
+    await client.request('POST', '/2/tweets', {
+      body: JSON.stringify({ text: 'hello' }),
+      idempotencyKey: 'explicit-ts-key',
+    });
+    expect(seenKeys[seenKeys.length - 1]).toBe('explicit-ts-key');
+
+    // GET never auto-generates an Idempotency-Key.
+    await client.request('GET', '/2/users/me');
+    expect(seenKeys[seenKeys.length - 1]).toBeNull();
+
+    // 409 idempotency-response-unavailable is NOT retried.
+    const beforeCalls = seenKeys.length;
+    const unreplayableErr = (await captureRejection(() =>
+      client.request('POST', '/2/tweets/unreplayable', {
+        body: JSON.stringify({ text: 'hello' }),
+      })
+    )) as ApiError;
+    expect(seenKeys.length - beforeCalls).toBe(1);
+    expect(unreplayableErr.status).toBe(409);
+    expect(unreplayableErr.errorType).toBe(
+      'https://api.x.com/2/problems/idempotency-response-unavailable'
+    );
+  });
 });

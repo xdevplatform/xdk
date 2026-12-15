@@ -409,6 +409,83 @@ class TestClientLoopbackE2E:
 
             assert seen_minor_headers == ["174", "174", "174", "174"]
 
+    def test_idempotency_key_auto_generation_and_conflict_retry(self) -> None:
+        with MockXApiServer() as server:
+            seen_keys: List[Optional[str]] = []
+            calls = {"n": 0}
+
+            def responder(req: Any) -> Optional[MockResponse]:
+                if req.path == "/2/tweets" and req.method == "POST":
+                    seen_keys.append(req.headers.get("Idempotency-Key"))
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        return MockResponse.json(
+                            503,
+                            {"title": "Service Unavailable", "status": 503},
+                            extra_headers={"Retry-After": "0"},
+                        )
+                    if calls["n"] == 2:
+                        return MockResponse.json(
+                            409,
+                            {
+                                "type": "https://api.x.com/2/problems/idempotency-conflict",
+                                "title": "Idempotency Conflict",
+                                "status": 409,
+                            },
+                            extra_headers={"Retry-After": "0"},
+                        )
+                    return MockResponse.json(201, {"data": {"id": "post_1"}})
+                if req.path == "/2/tweets/unreplayable" and req.method == "POST":
+                    return MockResponse.json(
+                        409,
+                        {
+                            "type": "https://api.x.com/2/problems/idempotency-response-unavailable",
+                            "title": "Idempotency Response Unavailable",
+                            "status": 409,
+                        },
+                    )
+                if req.path == "/2/users/by/username/ReadOnly":
+                    seen_keys.append(req.headers.get("Idempotency-Key"))
+                    return MockResponse.json(200, {"data": {"id": "1", "username": "ReadOnly"}})
+                return None
+
+            server.set_responder(responder)
+            client = Client(
+                base_url=server.base_url,
+                bearer_token="test-bearer",
+                max_retries=3,
+                retry_backoff=0.0,
+            )
+
+            resp = client._send_with_retry("POST", f"{server.base_url}/2/tweets", json={"text": "hi"})
+            assert resp.status_code == 201
+            assert len(seen_keys) == 3
+            assert seen_keys[0] is not None and len(seen_keys[0]) == 36
+            assert seen_keys[0] == seen_keys[1] == seen_keys[2]
+
+            # GET does not auto-generate an Idempotency-Key even with retries enabled.
+            client.users.get_by_username("ReadOnly")
+            assert seen_keys[-1] is None
+
+            # Explicit Idempotency-Key is preserved verbatim.
+            explicit_resp = client._send_with_retry(
+                "POST",
+                f"{server.base_url}/2/tweets",
+                headers={"Idempotency-Key": "explicit-py-key"},
+                json={"text": "hi"},
+            )
+            assert explicit_resp.status_code == 201
+            assert seen_keys[-1] == "explicit-py-key"
+
+            # 409 idempotency-response-unavailable is NOT retried.
+            unreplayable = client._send_with_retry(
+                "POST", f"{server.base_url}/2/tweets/unreplayable", json={"text": "hi"}
+            )
+            assert unreplayable.status_code == 409
+            with pytest.raises(ApiError) as err:
+                client._raise_for_status(unreplayable)
+            assert err.value.error_type == "https://api.x.com/2/problems/idempotency-response-unavailable"
+
     def test_write_auth_priority_prefers_user_token_over_bearer_on_multi_scheme_endpoints(
         self,
     ) -> None:

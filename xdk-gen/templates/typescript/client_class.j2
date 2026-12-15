@@ -218,7 +218,7 @@ export class {{ tag.class_name }}Client {
             requestOptions: requestOptions = {}
         } = normalizedOptions;
         {% else %}
-        const requestOptions = {};
+        const requestOptions: RequestOptions = {};
         {% endif %}
 
         // Build the path with path parameters
@@ -262,10 +262,27 @@ export class {{ tag.class_name }}Client {
         {% endif %}
         {% endfor %}
 
+        // Build header parameters
+        const headerParams: Record<string, string> = {};
+        {% for param in operation.parameters | selectattr('location', 'equalto', 'header') %}
+        {% if param.variable_name %}
+        if ({{ param.variable_name }} !== undefined && {{ param.variable_name }} !== null) {
+            headerParams['{{ param.original_name }}'] = String({{ param.variable_name }});
+        }
+        {% endif %}
+        {% endfor %}
+
+        const mergedHeaders: Record<string, string> = {
+            {% if operation.request_body and operation.request_body.content and "application/octet-stream" in operation.request_body.content and "application/json" not in operation.request_body.content %}
+            'Content-Type': 'application/octet-stream',
+            {% endif %}
+            ...headerParams,
+            ...(requestOptions.headers || {}),
+        };
+
         // Prepare request options
         const finalRequestOptions: RequestOptions = {
             {% if operation.request_body and operation.request_body.content and "application/octet-stream" in operation.request_body.content and "application/json" not in operation.request_body.content %}
-            headers: { 'Content-Type': 'application/octet-stream' },
             body: body as any,
             {% elif operation.request_body and operation.request_body.required %}
             body: JSON.stringify(transformKeysToSnake(body || {})),
@@ -287,10 +304,9 @@ export class {{ tag.class_name }}Client {
             security: [],
             {% endif %}
             {% if operation.parameters | rejectattr('required') | list | length > 0 or (operation.request_body and not operation.request_body.required) %}
-            ...requestOptions
-            {% else %}
-            // No optional parameters, using empty request options
+            ...requestOptions,
             {% endif %}
+            ...(Object.keys(mergedHeaders).length > 0 ? { headers: mergedHeaders } : {}),
         };
 
         return this.client.request<{% if operation.responses and (

@@ -271,6 +271,21 @@ public sealed class XClient : IDisposable
             opts);
     }
 
+    private const string IdempotencyConflictType = "https://api.x.com/2/problems/idempotency-conflict";
+
+    private static bool HasHeaderIgnoreCase(IReadOnlyDictionary<string, string>? headers, string target)
+    {
+        if (headers == null) return false;
+        foreach (var key in headers.Keys)
+        {
+            if (string.Equals(key, target, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private async Task<HttpResponseMessage> ExecuteWithRetryAsync(
         HttpMethod method,
         string path,
@@ -285,6 +300,23 @@ public sealed class XClient : IDisposable
         bool allowRetry = true)
     {
         var maxAttempts = (allowRetry && Retry) ? (MaxRetries + 1) : 1;
+        IReadOnlyDictionary<string, string>? attemptExtraHeaders = extraHeaders;
+        if (string.Equals(method.Method, "POST", StringComparison.OrdinalIgnoreCase)
+            && maxAttempts > 1
+            && !HasHeaderIgnoreCase(_defaultHeaders, "Idempotency-Key")
+            && !HasHeaderIgnoreCase(extraHeaders, "Idempotency-Key"))
+        {
+            var copy = new Dictionary<string, string>();
+            if (extraHeaders != null)
+            {
+                foreach (var kv in extraHeaders)
+                {
+                    copy[kv.Key] = kv.Value;
+                }
+            }
+            copy["Idempotency-Key"] = Guid.NewGuid().ToString("D");
+            attemptExtraHeaders = copy;
+        }
 
         for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
@@ -292,7 +324,7 @@ public sealed class XClient : IDisposable
                 method,
                 path,
                 queryParams,
-                extraHeaders,
+                attemptExtraHeaders,
                 body,
                 contentType,
                 securitySchemes,
@@ -332,6 +364,7 @@ public sealed class XClient : IDisposable
                     continue;
                 }
 
+                var retryAfterDelta = response.Headers.RetryAfter?.Delta;
                 var rawText = await ReadContentStringAsync(response, cancellationToken).ConfigureAwait(false);
                 var headersDict = response.Headers
                     .Concat(response.Content.Headers)
@@ -394,6 +427,24 @@ public sealed class XClient : IDisposable
                     {
                         // Non-JSON error body
                     }
+                }
+
+                if (attempt + 1 < maxAttempts
+                    && statusInt == 409
+                    && errorData.HasValue
+                    && errorData.Value.ValueKind == JsonValueKind.Object
+                    && errorData.Value.TryGetProperty("type", out var typeProp)
+                    && typeProp.ValueKind == JsonValueKind.String
+                    && string.Equals(typeProp.GetString(), IdempotencyConflictType, StringComparison.Ordinal))
+                {
+                    var delay = retryAfterDelta.HasValue
+                        ? TimeSpan.FromMilliseconds(Math.Min(5000, Math.Max(0, retryAfterDelta.Value.TotalMilliseconds)))
+                        : TimeSpan.FromMilliseconds(Math.Min(2000, 100 * Math.Pow(2, attempt)));
+                    if (delay > TimeSpan.Zero)
+                    {
+                        await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                    }
+                    continue;
                 }
 
                 throw new XApiException(message, statusCode, headersDict, rawText, errorData);

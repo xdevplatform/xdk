@@ -151,6 +151,8 @@ export interface RequestOptions {
   security?: Array<Record<string, string[]>>;
   /** Whether this endpoint returns binary data (ArrayBuffer) - determined from OpenAPI spec */
   binary?: boolean;
+  /** Optional Idempotency-Key header value for safe POST retries (1-255 visible ASCII chars) */
+  idempotencyKey?: string;
 }
 
 /**
@@ -442,6 +444,23 @@ export class Client {
       }
     }
 
+    const maxAttempts = this.retry ? Math.max(0, this.maxRetries) + 1 : 1;
+    const retryableStatuses = new Set([429, 500, 502, 503, 504]);
+    const idempotencyConflictType = 'https://api.x.com/2/problems/idempotency-conflict';
+
+    const hasExplicitIdempotencyKey =
+      this.headers.has('Idempotency-Key') ||
+      (options.headers
+        ? Object.keys(options.headers).some(k => k.toLowerCase() === 'idempotency-key')
+        : false);
+
+    const resolvedIdempotencyKey = hasExplicitIdempotencyKey
+      ? undefined
+      : options.idempotencyKey ||
+        (method.toUpperCase() === 'POST' && maxAttempts > 1
+          ? Client.generateIdempotencyKey()
+          : undefined);
+
     // Build headers per attempt so OAuth 1.0a generates a fresh nonce/timestamp
     // and expired OAuth 2.0 user tokens refresh on retries.
     const buildAttemptHeaders = async (): Promise<Headers> => {
@@ -472,11 +491,27 @@ export class Client {
         });
       }
 
+      if (resolvedIdempotencyKey && !headers.has('Idempotency-Key')) {
+        headers.set('Idempotency-Key', resolvedIdempotencyKey);
+      }
+
       return headers;
     };
 
-    const maxAttempts = this.retry ? Math.max(0, this.maxRetries) + 1 : 1;
-    const retryableStatuses = new Set([429, 500, 502, 503, 504]);
+    const sleepForRetry = async (attempt: number, retryAfter?: string | null): Promise<void> => {
+      const parsedDelay = retryAfter ? Number(retryAfter) * 1000 : NaN;
+      const delayMs = !Number.isNaN(parsedDelay) && parsedDelay >= 0
+        ? Math.min(parsedDelay, 5000)
+        : Math.min(100 * Math.pow(2, attempt), 2000);
+      if (delayMs > 0) {
+        await new Promise(resolve => {
+          const t = setTimeout(resolve, delayMs);
+          if (typeof (t as any)?.unref === 'function') {
+            (t as any).unref();
+          }
+        });
+      }
+    };
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const headers = await buildAttemptHeaders();
@@ -491,21 +526,9 @@ export class Client {
 
         if (!response.ok) {
           if (attempt + 1 < maxAttempts && !options.raw && retryableStatuses.has(response.status)) {
-            const retryAfter = response.headers?.get?.('retry-after');
-            const parsedDelay = retryAfter ? Number(retryAfter) * 1000 : NaN;
-            const delayMs = !Number.isNaN(parsedDelay) && parsedDelay >= 0
-              ? Math.min(parsedDelay, 5000)
-              : Math.min(100 * Math.pow(2, attempt), 2000);
             // Drain body if needed before retrying
             await response.text().catch(() => '');
-            if (delayMs > 0) {
-              await new Promise(resolve => {
-                const t = setTimeout(resolve, delayMs);
-                if (typeof (t as any)?.unref === 'function') {
-                  (t as any).unref();
-                }
-              });
-            }
+            await sleepForRetry(attempt, response.headers?.get?.('retry-after'));
             continue;
           }
 
@@ -524,6 +547,18 @@ export class Client {
             // The body could not be read at all (e.g. an aborted stream);
             // still surface the status line below.
             errorData = undefined;
+          }
+
+          if (
+            attempt + 1 < maxAttempts &&
+            !options.raw &&
+            response.status === 409 &&
+            errorData &&
+            typeof errorData === 'object' &&
+            errorData.type === idempotencyConflictType
+          ) {
+            await sleepForRetry(attempt, response.headers?.get?.('retry-after'));
+            continue;
           }
 
           const extractedMessage =
@@ -780,6 +815,28 @@ export class Client {
         `Please configure the appropriate authentication method.`
       );
     }
+  }
+
+  /**
+   * Generate an RFC 4122 UUIDv4 suitable for use as an Idempotency-Key header.
+   */
+  private static generateIdempotencyKey(): string {
+    const webCrypto = (globalThis as any)?.crypto;
+    if (webCrypto && typeof webCrypto.randomUUID === 'function') {
+      return webCrypto.randomUUID();
+    }
+    const bytes = new Uint8Array(16);
+    if (webCrypto && typeof webCrypto.getRandomValues === 'function') {
+      webCrypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < 16; i++) {
+        bytes[i] = Math.floor(Math.random() * 256);
+      }
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   }
 
   /**
