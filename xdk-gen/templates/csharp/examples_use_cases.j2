@@ -362,7 +362,7 @@ public static class UseCaseExamples
         }, ct);
         await client.Calls.GetCallAsync("call_1", cancellationToken: ct);
         await client.Calls.ListScheduledAsync(cancellationToken: ct);
-        await client.Calls.LeaveCallAsync("call_1", new LeaveCallRequest(), ct);
+        {% if "leave_call" in operations_with_body %}await client.Calls.LeaveCallAsync("call_1", new LeaveCallRequest(), ct);{% else %}await client.Calls.LeaveCallAsync("call_1", ct);{% endif %}
     }
 
     /// <summary>
