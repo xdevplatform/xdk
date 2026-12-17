@@ -412,7 +412,11 @@ public final class UseCaseExamples {
                                 .title("SDK Standup"));
         client.calls().getCall("call_1");
         client.calls().listScheduled();
+{%- if "POST /2/calls/{id}/leave" in request_body_endpoints %}
+        client.calls().leaveCall("call_1", new Schemas.LeaveCallRequest());
+{%- else %}
         client.calls().leaveCall("call_1");
+{%- endif %}
     }
 
     /**

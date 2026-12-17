@@ -299,9 +299,18 @@ macro_rules! language {
 
                 // Handle singleton template renders (once per SDK)
                 let tag_infos: Vec<_> = tags.iter().map(|tag| TagInfo::new(tag, $class_casing, $import_casing, $variable_casing)).collect();
+                let mut request_body_endpoints: Vec<String> = operations
+                    .values()
+                    .flatten()
+                    .filter(|og| og.operation.request_body.is_some())
+                    .map(|og| format!("{} {}", og.operation.method.to_uppercase(), og.operation.path))
+                    .collect();
+                request_body_endpoints.sort();
+                request_body_endpoints.dedup();
                 let sdk_context = SdkContext {
                     tags: tag_infos,
                     version: version.to_string(),
+                    request_body_endpoints,
                 };
 
                 $(
