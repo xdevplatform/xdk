@@ -128,6 +128,10 @@ pub struct TagsContext {
 pub struct SdkContext {
     pub tags: Vec<TagInfo>,
     pub version: String,
+    /// Sorted `"METHOD /path"` keys (e.g. `"POST /2/calls/{id}/leave"`) of every
+    /// operation that takes a request body, so hand-written example templates
+    /// can render calls that compile against whichever spec they are generated from.
+    pub request_body_endpoints: Vec<String>,
 }
 
 /// Context for rendering test templates

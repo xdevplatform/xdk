@@ -232,7 +232,7 @@ public sealed class XdkCanaryRunner : IDisposable
             BaseUrl = server.BaseUrl,
             OAuth1 = new OAuth1("ck", "cs_secret", "oob", "at", "ats_secret"),
         });
-        await client.Posts.CreateAsync(new CreatePostsRequest { Text = "Canary OAuth1" }, ct).ConfigureAwait(false);
+        await client.Posts.CreateAsync(new CreatePostsRequest { Text = "Canary OAuth1" }, cancellationToken: ct).ConfigureAwait(false);
         if (!MockXApiServer.VerifyOAuth1Signature(server.LastRequest!, "cs_secret", "ats_secret"))
         {
             throw new InvalidOperationException("OAuth1 HMAC-SHA1 verification failed");

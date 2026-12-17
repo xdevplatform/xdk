@@ -339,7 +339,11 @@ def run_communities_spaces_lists_examples(client: Client) -> None:
     )
     client.calls.get_call("call_1")
     _first_if_generator(client.calls.list_scheduled())
+{%- if "POST /2/calls/{id}/leave" in request_body_endpoints %}
+    client.calls.leave_call("call_1", body=schemas.LeaveCallRequest())
+{%- else %}
     client.calls.leave_call("call_1")
+{%- endif %}
 
 
 def run_discovery_and_notes_examples(client: Client) -> None:
